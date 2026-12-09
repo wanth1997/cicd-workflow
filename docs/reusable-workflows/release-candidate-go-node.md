@@ -2,7 +2,7 @@
 
 > Status: active reusable workflow
 >
-> Last updated: 2026-11-22
+> Last updated: 2026-12-10 · [Workflow source](../../.github/workflows/release-candidate-go-node.yml)
 
 Reusable Release Candidate workflow for a service with:
 
@@ -10,9 +10,6 @@ Reusable Release Candidate workflow for a service with:
 - PostgreSQL migration / schema check
 - Node frontend checks
 - service-owned release artifact build command
-
-The workflow has no built-in secrets and no deploy behavior. Optional Telegram
-notifications use a caller-provided `telegram_bot_token` secret.
 
 ## Jobs
 
@@ -22,6 +19,7 @@ notifications use a caller-provided `telegram_bot_token` secret.
 | `backend-migration` | Run fresh PostgreSQL migration and schema check. |
 | `frontend-checks` | Run frontend install / lint / tests / build through a service-owned script. |
 | `build-release` | Build and upload the release artifact after migration and frontend checks pass. When backend full shards are enabled, it runs in parallel with them to shorten the Release Candidate critical path. |
+| `notify-telegram` | Report the final status according to `telegram_notify_on`. |
 
 `run_backend_full_tests` defaults to `true` for backward compatibility. Service
 wrappers that run automatically on protected `main` pushes can set it to
@@ -58,20 +56,12 @@ that check when resolving a release run.
 | `telegram_chat_id` | no | empty, disables Telegram |
 | `telegram_notify_on` | no | `failure` |
 
-## Secrets
-
-| Secret | Required | Purpose |
-|---|---:|---|
-| `telegram_bot_token` | no | Service repo Telegram bot token used only when `telegram_chat_id` is set. |
+<a name="secrets"></a>
 
 ## Telegram Notifications
 
-When enabled, the final `notify-telegram` job sends one concise status message
-with repo, stage, workflow, status, branch, commit title plus short SHA, release
-id when available, job results, action guidance, and the GitHub Run URL.
-Set `telegram_chat_id` from a service repo variable and pass
-`telegram_bot_token` from a service repo secret. `telegram_notify_on` accepts
-`failure`, `always`, or `never`.
+For the optional `telegram_bot_token` secret and delivery rules, see the
+[shared notification contract](../service-contract.md#telegram-notifications).
 
 ## Output Artifacts
 
@@ -83,7 +73,7 @@ Set `telegram_chat_id` from a service repo variable and pass
 ```yaml
 jobs:
   release-candidate:
-    uses: wanth1997/cicd-workflow/.github/workflows/release-candidate-go-node.yml@v0.11.1
+    uses: wanth1997/cicd-workflow/.github/workflows/release-candidate-go-node.yml@v0.13.0
     with:
       service_name: zenincome
       go_version_file: go.mod

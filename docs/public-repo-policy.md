@@ -2,7 +2,7 @@
 
 > Status: active policy
 >
-> Last updated: 2026-05-22
+> Last updated: 2026-12-10
 
 This repository is public. Assume every committed file can be read by anyone.
 
@@ -26,7 +26,7 @@ This repository is public. Assume every committed file can be read by anyone.
 - API keys, payment keys, LINE tokens, Telegram bot tokens, or webhook URLs
 - staging or production logs
 - customer data
-- real private server inventory
+- real private server inventory, including private hostnames and IP addresses
 - copied runtime configuration from a service host
 
 ## Review Checklist
@@ -38,11 +38,21 @@ Before pushing:
 3. Confirm examples use fake values.
 4. Confirm service-specific runtime values are placeholders or intentionally
    public.
-5. Keep secret values in the consuming service repository's GitHub
-   Environments, not here.
+5. Keep service secrets in the caller's GitHub secrets or on its target server.
 
-Suggested local scan:
+## Local Documentation Checks
+
+Stage new files, then run these two steps from the repository root. They use
+the [CI definition](../.github/workflows/ci.yml) to scan tracked files,
+including `.github/`, and resolve Markdown link paths. The secret scan reports
+the file and line of a suspected value. Review service-specific values
+against the policy above and check section anchors separately.
 
 ```bash
-rg -n "BEGIN .*PRIVATE KEY|DATABASE_URL=|SECRET|TOKEN|PASSWORD|WEBHOOK|ssh-rsa|ssh-ed25519" .
+ruby -ryaml -e '
+  steps = YAML.load_file(".github/workflows/ci.yml").fetch("jobs").fetch("validate").fetch("steps")
+  ["Check public safety boundary", "Check Markdown relative links"].each do |name|
+    script = steps.find { |step| step["name"] == name }.fetch("run")
+    abort(name) unless system("bash", "-c", script)
+  end'
 ```

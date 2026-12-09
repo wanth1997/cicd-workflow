@@ -2,7 +2,7 @@
 
 > Status: active reusable workflow
 >
-> Last updated: 2026-11-22
+> Last updated: 2026-12-10 · [Workflow source](../../.github/workflows/release-candidate-node-python.yml)
 
 Reusable Release Candidate workflow for a service with:
 
@@ -11,17 +11,15 @@ Reusable Release Candidate workflow for a service with:
 - Node frontend checks
 - service-owned release artifact build command
 
-The workflow has no built-in secrets and no deploy behavior. Optional Telegram
-notifications use a caller-provided `telegram_bot_token` secret.
-
 ## Jobs
 
 | Job | Purpose |
 |---|---|
 | `backend-full-tests` | Optionally run full backend test shards from `backend_shards_json`. |
-| `backend-migration` | Run fresh PostgreSQL migration and schema drift check. |
-| `frontend-checks` | Run frontend install / lint / tests / build through a service-owned script. |
-| `build-release` | Build and upload the release artifact after migration and frontend checks pass. When backend full shards are enabled, it runs in parallel with them to shorten the Release Candidate critical path. |
+| `backend-migration` | Run the PostgreSQL migration and schema drift check unless `skip_backend_migration` is set. |
+| `frontend-checks` | Run the service's frontend script unless `skip_frontend_checks` is set. |
+| `build-release` | Build and upload once migration and frontend checks pass or the caller explicitly skips them. Full test shards can run in parallel. |
+| `notify-telegram` | Report the final status according to `telegram_notify_on`. |
 
 `run_backend_full_tests` defaults to `true` for backward compatibility. Service
 wrappers that run automatically on protected `main` pushes can set it to
@@ -32,8 +30,9 @@ fails, so consumers must only deploy artifacts from successful Release
 Candidate runs. The reusable staging and production preflight workflows enforce
 that check when resolving a release run.
 
-`skip_backend_migration` and `skip_frontend_checks` (both default `false`) skip
-that job. Set one only when the caller has proof that the exact tree of the
+`skip_backend_migration` and `skip_frontend_checks` are available from
+`v0.12.0`. Each defaults to `false` and skips its corresponding job when set
+to `true`. Set one only when the caller has proof that the exact tree of the
 commit already passed the same or a broader check, for example in pull
 request CI on a merge commit whose tree equals the tested one; when in doubt,
 leave it `false`. `build-release` runs only when each check job succeeded or
@@ -68,20 +67,12 @@ job its input skipped, as it does for `backend-full-tests`.
 | `telegram_chat_id` | no | empty, disables Telegram |
 | `telegram_notify_on` | no | `failure` |
 
-## Secrets
-
-| Secret | Required | Purpose |
-|---|---:|---|
-| `telegram_bot_token` | no | Service repo Telegram bot token used only when `telegram_chat_id` is set. |
+<a name="secrets"></a>
 
 ## Telegram Notifications
 
-When enabled, the final `notify-telegram` job sends one concise status message
-with repo, stage, workflow, status, branch, commit title plus short SHA, release
-id when available, job results, action guidance, and the GitHub Run URL.
-Set `telegram_chat_id` from a service repo variable and pass
-`telegram_bot_token` from a service repo secret. `telegram_notify_on` accepts
-`failure`, `always`, or `never`.
+For the optional `telegram_bot_token` secret and delivery rules, see the
+[shared notification contract](../service-contract.md#telegram-notifications).
 
 ## Output Artifacts
 
@@ -93,7 +84,7 @@ Set `telegram_chat_id` from a service repo variable and pass
 ```yaml
 jobs:
   release-candidate:
-    uses: wanth1997/cicd-workflow/.github/workflows/release-candidate-node-python.yml@v0.11.1
+    uses: wanth1997/cicd-workflow/.github/workflows/release-candidate-node-python.yml@v0.13.0
     with:
       service_name: ppclub
       python_version: "3.11"

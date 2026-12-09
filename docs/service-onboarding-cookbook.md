@@ -2,7 +2,7 @@
 
 > Status: onboarding guide
 >
-> Last updated: 2026-11-22
+> Last updated: 2026-12-10
 >
 > Reference rollouts: Linkcourt, also known as PP Club; ZenIncome
 
@@ -32,17 +32,10 @@ Actions workflow。目標是讓每個 service 只維護自己的業務腳本與�
 - 選擇符合 runtime family 的 reusable workflow：Python backend 用
   `*-node-python.yml`，Go backend 用 `*-go-node.yml`。不要為了套用共用流程而把
   service script 寫成偽裝成另一個 runtime。
-- 所有 caller workflow 都要 pin 到 tag，例如 `@v0.11.1`。不要用 moving
-  `main`。
-- 先上無 secret、無遠端副作用的流程：PR CI、Release Candidate、Deploy Dry
-  Run、runner-local Deploy Staging、Production Preflight。
-- 任何 secret value、`.env`、server inventory、production/staging log 都不能
-  放到這個 public repo。service runtime values 要留在 consuming service repo
-  的 GitHub Environments 或目標主機。
-- 每次搬遷只搬一個 workflow family。先在 branch 上跑綠，再改 branch
-  protection。
-- 不要預猜 GitHub check names。等 reusable workflow 實際跑完後，記錄 GitHub
-  顯示的精確 check names，再更新 branch protection。
+- 依 [README 的版本規則](../README.md#versioning)釘選包含所需 inputs 的 release tag。
+- PR CI 與 Release Candidate 之後，先驗證 runner-local 安裝。Telegram 通知、staging URL smoke 和 production health check 都是選用功能。
+- Service runtime values 由消耗端保管。可提交的檔案與範例依[公開倉庫政策](public-repo-policy.md)檢查。
+- 每次搬遷一個 workflow family，依[推進順序](#推進順序)驗證後再更新 branch protection。
 
 ## Service 適用性檢查
 
@@ -51,13 +44,14 @@ Actions workflow。目標是讓每個 service 只維護自己的業務腳本與�
 
 | 項目 | 要確認的事 |
 |---|---|
-| Service id | 穩定、短、小寫，例如 Linkcourt/PP Club 使用 `ppclub`。artifact prefix 會用到它。 |
-| Default branch | `main` 或 `master`。所有 wrapper 的 trigger 與 `release_branch` 要一致。 |
+| Service id | 穩定、短、小寫，例如 Linkcourt/PP Club 使用 `ppclub`。測試報告與 dry-run artifact 名稱使用 `service_name`，release artifact 的前綴由 `release_artifact_prefix` 指定。 |
+| Default branch | PR 與 push trigger 使用服務的實際 default branch。Staging 和 preflight 自動挑選 run 時使用 `release_branch`，其預設為 `master`。 |
 | Runtime | Backend（Python `python_version` 或 Go `go_version_file`）與 Node frontend 版本（例如 Python `3.11` / Go `go.mod`、Node `24`）。 |
 | Repo layout | backend/frontend 目錄、backend dependency file（Python `backend_dependency_file` 或 Go `go_dependency_file`）、NPM lockfile 都要固定。 |
 | Backend suites | 至少要能分出 fast、migration regression、full shards。 |
 | Migration check | 必須能使用 workflow 提供的 ephemeral `DATABASE_URL`，不能打到真實 DB。 |
 | Frontend checks | 必須能用單一 script 完成 install、lint、test、build。 |
+| Deploy Dry Run | 共用 dry run 會安裝 `backend_dependency_file` 的 pip 依賴並設定 Node。Go 服務先確認自己的建置方式符合這個介面。 |
 | Release artifact | 必須能由 service script 建立可安裝的 release directory。 |
 | Install contract | 必須支援 runner-local install，且能遵守 `--skip-migrations`、`--no-restart`。 |
 | Staging/production | 初期只證明 runner-local 與 read-only health。SSH deploy 與真實 production deploy 留在 service repo。 |
@@ -83,15 +77,15 @@ Reusable workflow 會呼叫 service repo 裡的 command。這些 command 要從 
 - backend payload
 - frontend build output
 
-`release_install_command` 安裝完成後，target root 至少要符合：
+`release_install_command` 安裝完成後，三支 runner-local workflow 都會檢查以下項目。
 
 - `<target-root>/current` 是 symlink
 - `<target-root>/current/release-manifest.json` 是合法 JSON
 - `<target-root>/current/deploy-audit.json` 是合法 JSON
-- `<target-root>/current/backend` 存在
-- `<target-root>/current/frontend-dist` 存在
 
-`release-manifest.json` 至少要能讓 staging/prod proof 比對（`database` 欄位依服務使用 `alembic_head` 或對應的 Go migration revision）：
+Staging 和 preflight 還會檢查 `current/backend` 與 `current/frontend-dist` 兩個目錄。Preflight 會比對 staging manifest 和 release manifest 的完整 JSON，且至少一份 staging `deploy-audit.json` 的 `release_id` 必須與 release manifest 相同。
+
+產生 staging proof 與執行 preflight 時，兩支 workflow 都讀取下列欄位。Go 服務接這段流程時也必須提供相同的 `database.alembic_head` 鍵。
 
 ```json
 {
@@ -105,34 +99,24 @@ Reusable workflow 會呼叫 service repo 裡的 command。這些 command 要從 
 
 ## 建議 Wrapper 檔案
 
-每個 service repo 建議保留這五個 caller workflow。以下範例使用 `main`，若
-service default branch 是 `master`，要同步改 trigger 與 `release_branch`。
+每個 service repo 可依下表命名 caller workflow。以下用 `main` 示意事件分工。Staging 與 preflight 的範例使用 `master`，導入時請對齊實際分支。
 
 事件分工：
 
 - PR CI 只在 `pull_request` to `main` 執行，並作為完整 merge gate。
-- Release Candidate 只在 `push` to `main` 或手動觸發時執行；自動 main push
-  不重跑 backend full-test shards，只保留 migration、frontend、artifact build
-  這類 release 必要檢查。
+- 建議 Release Candidate 由 `push` to `main` 或手動觸發。兩個 runtime 的 RC 預設都會跑 backend full-test shards。若 PR CI 已負責完整測試，在 push wrapper 設 `run_backend_full_tests: false`，保留 migration、frontend 與 artifact build。
 - Feature branch push 不建議呼叫 full reusable workflow；若需要，可在 service
   repo 自行加一個快速 lint/format workflow。
 
-Telegram 通知設定：
-
-- 在 service repo 設定 repository variable `TELEGRAM_CHAT_ID`。
-- 在 service repo 設定 repository secret `TELEGRAM_BOT_TOKEN`。
-- `telegram_notify_on: failure` 只會在非 success 時通知；若要每次都通知，改成
-  `always`。
-- `telegram_notify_on: never`（v0.8.0 起）整個 `notify-telegram` job 會被跳過，不開 runner、
-  不計 Actions 分鐘。service 已用 `workflow_run` 監聽器統一發失敗通知時用這個，避免重複通知。
+Telegram 的變數、secret 與傳送條件見[共用通知契約](service-contract.md#telegram-notifications)。服務若已有 `workflow_run` 監聽器統一發通知，可用 `telegram_notify_on: never` 跳過通知 job。
 
 ### Wrapper 範例索引
 
-各 caller workflow 的完整 YAML 範本與精確 input 表集中在以下檔案（請統一釘選最新 release tag，如 `@v0.11.1`）：
+Python PR CI 提供含 trigger 的完整 caller YAML。Go PR CI 提供 input 表，其餘連結指向可放入 caller 的 `jobs` 範例。
 
 | Caller workflow | 對應 reusable workflow 與 Wrapper Example |
 |---|---|
-| `.github/workflows/pr-ci.yml` | Python+Node：[`examples/pr-ci-wrapper.yml`](../examples/pr-ci-wrapper.yml)、[`pr-ci-node-python.md`](reusable-workflows/pr-ci-node-python.md)；Go+Node：[`pr-ci-go-node.md`](reusable-workflows/pr-ci-go-node.md) |
+| `.github/workflows/pr-ci.yml` | Python+Node 的[完整 caller](../examples/pr-ci-wrapper.yml)與[input 表](reusable-workflows/pr-ci-node-python.md#inputs)，以及 Go+Node 的[input 表](reusable-workflows/pr-ci-go-node.md#inputs) |
 | `.github/workflows/release-candidate.yml` | Python+Node：[`release-candidate-node-python.md`](reusable-workflows/release-candidate-node-python.md#wrapper-example)；Go+Node：[`release-candidate-go-node.md`](reusable-workflows/release-candidate-go-node.md#wrapper-example) |
 | `.github/workflows/deploy-dry-run.yml` | [`deploy-dry-run-artifact.md`](reusable-workflows/deploy-dry-run-artifact.md#wrapper-example) |
 | `.github/workflows/deploy-staging.yml` | [`deploy-staging-artifact.md`](reusable-workflows/deploy-staging-artifact.md#wrapper-example) |
@@ -146,9 +130,9 @@ Telegram 通知設定：
    backend full shards、migration check、frontend checks 都跑綠。
 3. 記錄 GitHub 顯示的實際 check names，再更新 branch protection。不要沿用舊
    workflow 的 required checks。
-4. 新增 Release Candidate wrapper，從 default branch 跑一次。確認 main push
-   沒有重跑 backend full shards，release artifact 名稱符合
-   `<service>-release-*`，且 artifact 裡有 manifest。
+4. 新增 Release Candidate wrapper，從 default branch 跑一次。確認該分支的 push
+   沒有重跑已交給 PR CI 的 backend full shards，release artifact 名稱由
+   `release_artifact_prefix` 接上 `release_id`，符合下游的 `release_artifact_pattern`，且 artifact 裡有 manifest。
 5. 新增 Deploy Dry Run wrapper，確認 runner-local install 會產生 `current`
    symlink、`release-manifest.json`、`deploy-audit.json`。
 6. 新增 Deploy Staging wrapper。第一次建議指定 `release_run_id`，避免抓到不是

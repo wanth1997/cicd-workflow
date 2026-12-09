@@ -2,7 +2,7 @@
 
 > Status: active reusable workflow
 >
-> Last updated: 2026-11-22
+> Last updated: 2026-12-10 · [Workflow source](../../.github/workflows/pr-ci-go-node.yml)
 
 Reusable PR CI workflow for a service with:
 
@@ -11,9 +11,6 @@ Reusable PR CI workflow for a service with:
 - ephemeral PostgreSQL migration check
 - service-owned test scripts
 - optional full backend test shards for PR merge gates
-
-The workflow has no built-in secrets and no deploy behavior. Optional Telegram
-notifications use a caller-provided `telegram_bot_token` secret.
 
 ## Jobs
 
@@ -24,6 +21,7 @@ notifications use a caller-provided `telegram_bot_token` secret.
 | `backend-full-tests` | Optionally run full Go backend test shards from `backend_full_shards_json`. |
 | `backend-migration` | Run fresh PostgreSQL migration and schema check. |
 | `frontend-checks` | Run frontend install / lint / tests / build through a service-owned script. |
+| `notify-telegram` | Report the final status according to `telegram_notify_on`. |
 
 ## Inputs
 
@@ -54,32 +52,27 @@ notifications use a caller-provided `telegram_bot_token` secret.
 | `postgres_service_options` | no | `--memory=768m --cpus=2` |
 | `backend_host_lock` | no | empty, no lock (absolute path of a host-wide lock file, self-hosted only) |
 
-## Secrets
-
-| Secret | Required | Purpose |
-|---|---:|---|
-| `telegram_bot_token` | no | Service repo Telegram bot token used only when `telegram_chat_id` is set. |
+<a name="secrets"></a>
 
 ## Telegram Notifications
 
-When enabled, the final `notify-telegram` job sends one concise status message
-with repo, stage, workflow, status, branch, commit title plus short SHA, job
-results, action guidance, and the GitHub Run URL. `telegram_notify_on` accepts
-`failure`, `always`, or `never`.
+For the optional `telegram_bot_token` secret and delivery rules, see the
+[shared notification contract](../service-contract.md#telegram-notifications).
 
 ## Runners
 
 `runner` sets `runs-on` for `backend-fast-tests`, `backend-migration-tests`,
 `backend-full-tests`, `backend-migration` and `frontend-checks`. A value that
 starts with `[` is read as a JSON array of labels; anything else is one label.
-`notify-telegram` always runs on `ubuntu-latest`, so a failure is still
-reported when a self-hosted machine is down.
+When enabled, `notify-telegram` runs on `ubuntu-latest` after its dependencies
+finish. A job still queued for a self-hosted runner delays that notification.
 
 The workflow does not pick or check the runner itself. A caller that wants a
 self-hosted runner with a fallback to GitHub-hosted resolves it in its own
-job first (for example from the repository's runner list) and passes the
-result here. A self-hosted label set must include a label that no deploy or
-production runner carries, so a PR job can never land on one.
+job first (for example with [`pool-pick`](../../README.md#pool-pick)) and
+passes the resulting label or JSON label array here. A self-hosted label set
+must include a label that no deploy or production runner carries, so a PR job
+can never land on one.
 
 What changes on a self-hosted runner (`runner.environment == 'self-hosted'`):
 
@@ -91,11 +84,8 @@ What changes on a self-hosted runner (`runner.environment == 'self-hosted'`):
   `actions/setup-go` and `actions/setup-node` resolve their cache paths
   (`go env GOMODCACHE`/`GOCACHE`, `npm config get cache`) under that `HOME`
   on both restore and save. The cache version includes those absolute
-  paths, so each runner keeps its own cache entries; after its first run a
-  runner hits its own cache. GitHub-hosted jobs skip this step.
-- `actions/checkout` runs with `persist-credentials: false`, so no token is
-  left in the workspace `.git/config` or in `_temp`. The service commands
-  must not need authenticated git.
+  paths, so restoring an entry depends on a matching cache key and paths.
+  GitHub-hosted jobs skip this step.
 
 - Backend host lock (`backend_host_lock`, empty by default). Some backend
   suites use a host-wide resource that separate jobs cannot isolate: for
@@ -124,6 +114,8 @@ What changes on a self-hosted runner (`runner.environment == 'self-hosted'`):
 
 On every runner:
 
+- Checkout sets `persist-credentials: false`. Service commands must work
+  without authenticated Git.
 - The PostgreSQL service publishes 5432 on a host port Docker picks (jobs on
   one machine never collide), and a step exports `DATABASE_URL` and
   `TEST_DATABASE_URL` with that port to `GITHUB_ENV`. The migration command

@@ -2,20 +2,21 @@
 
 > Status: active reusable workflow for runner-local staging proof
 >
-> Last updated: 2026-11-22
+> Last updated: 2026-12-10 · [Workflow source](../../.github/workflows/deploy-staging-artifact.yml)
 
 Reusable staging proof workflow for downloading an existing successful Release
 Candidate artifact and installing it into an ephemeral GitHub runner target.
 
-The workflow has no built-in secrets, no SSH, no remote server access, and no
-production behavior. Optional Telegram notifications use a caller-provided
-`telegram_bot_token` secret.
+The install runs locally. Passing `staging_base_url` also runs the caller's
+`staging_smoke_command` against that URL. The caller needs `actions: read` and
+`contents: read` to retrieve the release and check out its scripts.
 
 ## Jobs
 
 | Job | Purpose |
 |---|---|
-| `deploy-staging` | Resolve a Release Candidate run, download its artifact, install it locally, verify manifest / audit shape, write `staging-proof.json`, and upload `staging-deploy-<release_run_id>`. |
+| `deploy-staging` | Resolve a successful release run, download and install its artifact, verify the manifest and audit, then write and upload staging proof. |
+| `notify-telegram` | Report the final status according to `telegram_notify_on`. |
 
 ## Inputs
 
@@ -23,7 +24,7 @@ production behavior. Optional Telegram notifications use a caller-provided
 |---|---:|---|
 | `service_name` | yes | |
 | `python_version` | yes | |
-| `release_run_id` | no | latest successful release workflow run |
+| `release_run_id` | no | Empty selects the latest successful `release_workflow_name` run on `release_branch`. |
 | `release_workflow_name` | no | `Release Candidate` |
 | `release_branch` | no | `master` |
 | `release_artifact_pattern` | yes | |
@@ -37,22 +38,17 @@ production behavior. Optional Telegram notifications use a caller-provided
 | `telegram_chat_id` | no | empty, disables Telegram |
 | `telegram_notify_on` | no | `failure` |
 
-## Secrets
-
-| Secret | Required | Purpose |
-|---|---:|---|
-| `telegram_bot_token` | no | Service repo Telegram bot token used only when `telegram_chat_id` is set. |
+<a name="secrets"></a>
 
 ## Telegram Notifications
 
-When enabled, the final `notify-telegram` job sends one concise status message
-with repo, stage, workflow, status, branch, commit title plus short SHA, job
-result, related Release Candidate run URL, action guidance, and the current
-GitHub Run URL. `telegram_notify_on` accepts `failure`, `always`, or `never`.
+For the optional `telegram_bot_token` secret and delivery rules, see the
+[shared notification contract](../service-contract.md#telegram-notifications).
 
 ## Output Artifacts
 
-- `staging-deploy-<release_run_id>`
+The artifact name is `<staging_proof_artifact_prefix><release_run_id>`.
+With the default prefix it is `staging-deploy-<release_run_id>`.
 
 The artifact contains:
 
@@ -66,7 +62,7 @@ The artifact contains:
 jobs:
   deploy-staging-runner-local:
     if: ${{ inputs.deploy_target == 'runner-local' }}
-    uses: wanth1997/cicd-workflow/.github/workflows/deploy-staging-artifact.yml@v0.11.1
+    uses: wanth1997/cicd-workflow/.github/workflows/deploy-staging-artifact.yml@v0.13.0
     with:
       service_name: ppclub
       python_version: "3.11"

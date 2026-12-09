@@ -12,11 +12,15 @@ Public repository hosting reusable GitHub Actions workflows (`.github/workflows/
 
 ## 架構速覽
 
-- `.github/workflows/`: 7 reusable `workflow_call` workflows (`pr-ci-node-python.yml`, `pr-ci-go-node.yml`, `release-candidate-node-python.yml`, `release-candidate-go-node.yml`, `deploy-dry-run-artifact.yml`, `deploy-staging-artifact.yml`, `production-preflight-artifact.yml`) plus `ci.yml` (this repo's own static CI).
-- `.github/actions/pool-pick/` & `pool-evidence/`: stdlib Python composite actions + `test.sh` offline fixture suites; callers pin by 40-char commit SHA.
+- `.github/workflows/` contains [seven reusable workflows](docs/README.md#reusable-workflows) and this repository's [static CI](.github/workflows/ci.yml).
+- `.github/actions/` contains `pool-pick` and `pool-evidence`. Both use Bash and Python's standard library and have offline `test.sh` suites. `pool-pick` uses `curl` for GitHub reads. Callers pin the actions by full commit SHA.
 - `docs/` & `examples/`: public safety policy, service contract, onboarding cookbook, per-workflow reference docs, and caller wrapper examples.
 
 ## 驗證命令
+
+文件變更執行[公開安全掃描與 Markdown 連結檢查](docs/public-repo-policy.md#local-documentation-checks)，章節錨點另行核對。
+
+Workflow 與 pool action 的檢查命令如下。
 
 ```bash
 ruby -ryaml -e 'Dir[".github/workflows/*.yml", ".github/actions/*/action.yml"].sort.each { |f| YAML.load_file(f) }'
@@ -27,7 +31,7 @@ bash .github/actions/pool-evidence/test.sh
 
 ## 專案特有規則與禁忌
 
-- **Public repo boundary**: Never commit secrets, `.env` files, SSH keys, real DB/webhook URLs, private hostnames/IPs, staging/prod logs, or customer data -> [public-repo-policy.md](docs/public-repo-policy.md). `ci.yml` enforces secret/path scanning and relative Markdown link resolution on every PR.
+- Follow the [public repository policy](docs/public-repo-policy.md) for secrets, infrastructure details, logs, and customer data. CI scans tracked files on pushes and PRs to `main` and on manual runs. Its Markdown link step runs on PRs to `main` and on manual runs.
 - Keep reusable workflow changes backward-compatible via safe input defaults; update the matching `docs/reusable-workflows/<name>.md` when inputs, outputs, or artifacts change.
 - `.github/actions/pool-pick/fixtures/status-*.json` must use sanitized fake names (`example-app`, `pool-canary`, `example-host`).
 
@@ -36,7 +40,8 @@ bash .github/actions/pool-evidence/test.sh
 | 什麼時候讀 | 文件 | 涵蓋 |
 |---|---|---|
 | 新增或修改任何檔案前 | [public-repo-policy.md](docs/public-repo-policy.md) | Public 安全紅線與發 PR 前掃描清單 |
-| 修改 `.github/actions/pool-*` 前 | [README.md](README.md) | `pool-pick` 決策順序、inputs/outputs、`pool-evidence` cgroup 規則與 fixture 來源 |
+| 查找或新增文件時 | [docs/README.md](docs/README.md) | 全部文件與各自用途 |
+| 修改 `.github/actions/pool-*` 前 | [Pool Actions](README.md#pool-actions) | `pool-pick` 決策順序、inputs/outputs、`pool-evidence` cgroup 規則與 fixture 來源 |
 | 修改 reusable workflows 前 | [service-contract.md](docs/service-contract.md)、[service-onboarding-cookbook.md](docs/service-onboarding-cookbook.md) | Caller 與 reusable workflow 職責切分、script 與 manifest 契約 |
 
 ## 相關文件
