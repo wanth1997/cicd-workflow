@@ -67,12 +67,25 @@ starts with `[` is read as a JSON array of labels; anything else is one label.
 When enabled, `notify-telegram` runs on `ubuntu-latest` after its dependencies
 finish. A job still queued for a self-hosted runner delays that notification.
 
-The workflow does not pick or check the runner itself. A caller that wants a
-self-hosted runner with a fallback to GitHub-hosted resolves it in its own
-job first (for example with [`pool-pick`](../../README.md#pool-pick)) and
-passes the resulting label or JSON label array here. A self-hosted label set
-must include a label that no deploy or production runner carries, so a PR job
-can never land on one.
+The caller chooses the runner. If it uses the [`pool-pick` job](../../README.md#pool-pick),
+its `runs_on_heavy` output is JSON in both cases. The string input `runner`
+expects a bare label such as `ubuntu-latest`, or the original JSON text for
+an array of labels. On the job that calls `pr-ci-go-node.yml`, depend on
+`pick` and add `runner` to the existing `with` block.
+
+```yaml
+needs: pick
+with:
+  runner: >-
+    ${{ startsWith(needs.pick.outputs.runs_on_heavy, '[')
+        && needs.pick.outputs.runs_on_heavy
+        || fromJSON(needs.pick.outputs.runs_on_heavy) }}
+```
+
+`fromJSON` removes the JSON quotes from a single label, including a pool
+label such as `pool-win-heavy`. For an array the caller passes the text
+through, and the reusable workflow decodes it in `runs-on`. A self-hosted
+label set must include a label that no deploy or production runner carries.
 
 What changes on a self-hosted runner (`runner.environment == 'self-hosted'`):
 

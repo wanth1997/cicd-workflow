@@ -26,8 +26,8 @@ and check out its scripts.
 |---|---:|---|
 | `service_name` | yes | n/a |
 | `python_version` | yes | n/a |
-| `release_run_id` | no | empty, resolves latest successful release branch run |
-| `staging_run_id` | no | Empty searches the 20 most recent successful `staging_workflow_name` runs on `release_branch` for an unexpired proof artifact for the selected release. |
+| `release_run_id` | no | Empty selects the latest successful release run. See [automatic selection and caller checks for explicit IDs](../service-contract.md#release-run-selection). |
+| `staging_run_id` | no | Empty searches the 20 most recent successful `staging_workflow_name` runs on `release_branch` for an unexpired proof artifact for the selected release. Both automatic and explicit selection check only the first page of each run's artifacts. |
 | `release_workflow_name` | no | `Release Candidate` |
 | `staging_workflow_name` | no | `Deploy Staging` |
 | `release_branch` | no | `master` |
@@ -44,8 +44,9 @@ and check out its scripts.
 | `telegram_chat_id` | no | empty, disables Telegram |
 | `telegram_notify_on` | no | `failure` |
 
-`require_remote_staging` requires proof with `deploy_target: remote-ssh` and
-`remote_deployed: true` when enabled. The [reusable staging workflow](deploy-staging-artifact.md) produces runner-local proof.
+The [reusable staging workflow](deploy-staging-artifact.md) produces runner-local
+proof. For a service-produced remote proof, use the [required staging proof fields](../service-contract.md#staging-proof-fields),
+including the flag read by the preflight summary.
 
 <a name="secrets"></a>
 
@@ -89,6 +90,9 @@ jobs:
 
   production-preflight:
     needs: production-gate
+    permissions:
+      actions: read
+      contents: read
     uses: wanth1997/cicd-workflow/.github/workflows/production-preflight-artifact.yml@v0.13.0
     with:
       service_name: ppclub

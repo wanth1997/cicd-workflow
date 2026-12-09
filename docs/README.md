@@ -29,3 +29,5 @@ Start with the public repository policy before contributing. To adopt a workflow
 | [Production Preflight](reusable-workflows/production-preflight-artifact.md) | Match a release artifact to staging proof and optionally run a confirmed read-only health check. |
 
 The [Python PR CI wrapper](../examples/pr-ci-wrapper.yml) is a complete caller workflow. The [cookbook wrapper table](service-onboarding-cookbook.md#wrapper-範例索引) points to the other job examples and input tables.
+
+When first merging this index into an existing local checkout, use `git merge --no-overwrite-ignore <reviewed-ref>`. Earlier checkouts used this path for an ignored private draft. If Git reports a collision, move the draft to a private location outside the checkout and verify it is there before retrying the merge.

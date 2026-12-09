@@ -24,7 +24,7 @@ The install runs locally. Passing `staging_base_url` also runs the caller's
 |---|---:|---|
 | `service_name` | yes | |
 | `python_version` | yes | |
-| `release_run_id` | no | Empty selects the latest successful `release_workflow_name` run on `release_branch`. |
+| `release_run_id` | no | Empty selects the latest successful release run. See [automatic selection and caller checks for explicit IDs](../service-contract.md#release-run-selection). |
 | `release_workflow_name` | no | `Release Candidate` |
 | `release_branch` | no | `master` |
 | `release_artifact_pattern` | yes | |
@@ -52,7 +52,7 @@ With the default prefix it is `staging-deploy-<release_run_id>`.
 
 The artifact contains:
 
-- `staging-proof.json`
+- [`staging-proof.json` fields read by preflight](../service-contract.md#staging-proof-fields)
 - `release-manifest.json`
 - `deploy-audit.json`
 
@@ -62,6 +62,9 @@ The artifact contains:
 jobs:
   deploy-staging-runner-local:
     if: ${{ inputs.deploy_target == 'runner-local' }}
+    permissions:
+      actions: read
+      contents: read
     uses: wanth1997/cicd-workflow/.github/workflows/deploy-staging-artifact.yml@v0.13.0
     with:
       service_name: ppclub

@@ -68,8 +68,8 @@ Reusable workflow 會呼叫 service repo 裡的 command。這些 command 要從 
 | `frontend_ci_command` | Node runtime 與 npm cache | 安裝 frontend dependencies，跑 lint/test/build。 |
 | `build_release_command` | `REQUIRE_CLEAN` | 建立 release directory，並寫入 `$GITHUB_OUTPUT` 的 `release_id` 與 `release_dir`。 |
 | `release_install_command` | `--release-dir`、`--target-root`、`--skip-migrations`、`--no-restart` | 安裝 artifact 到 target root，建立 `current` symlink，且在 skip/no-restart flags 存在時不得跑 migration 或重啟服務。 |
-| `staging_smoke_command` | `BASE_URL`、`STAGING_TENANT_HOSTS` | 當 wrapper 傳入 staging URL 時，執行 read-only smoke check。 |
-| `health_check_command` | Production base URL 作為第一個參數 | 只做 read-only health check；Production Preflight 需要明確 confirmation 才會呼叫。 |
+| `staging_smoke_command` | `BASE_URL`、`STAGING_TENANT_HOSTS` | `staging_base_url` 非空時必填，執行 read-only smoke check。 |
+| `health_check_command` | Production base URL 作為第一個參數 | `production_base_url` 非空時必填，Production Preflight 取得明確 confirmation 後才執行 read-only health check。 |
 
 `build_release_command` 產出的 release directory 至少要包含：
 
@@ -112,7 +112,7 @@ Telegram 的變數、secret 與傳送條件見[共用通知契約](service-contr
 
 ### Wrapper 範例索引
 
-Python PR CI 提供含 trigger 的完整 caller YAML。Go PR CI 提供 input 表，其餘連結指向可放入 caller 的 `jobs` 範例。
+Python PR CI 提供含 trigger 的完整 caller YAML。Go PR CI 提供 input 表與 [pool runner 傳遞範例](reusable-workflows/pr-ci-go-node.md#runners)，其餘連結指向可放入 caller 的 `jobs` 範例。
 
 | Caller workflow | 對應 reusable workflow 與 Wrapper Example |
 |---|---|
@@ -201,13 +201,18 @@ Python PR CI 提供含 trigger 的完整 caller YAML。Go PR CI 提供 input 表
 
 ### Required scripts
 
+Use the [service-owned script contract](https://github.com/wanth1997/cicd-workflow/blob/main/docs/service-onboarding-cookbook.md#service-owned-script-contract) for command arguments and outputs.
+
 - [ ] backend_ci_command:
 - [ ] migration_check_command:
 - [ ] frontend_ci_command:
 - [ ] build_release_command:
 - [ ] release_install_command:
-- [ ] staging_smoke_command:
-- [ ] health_check_command:
+
+### Conditional scripts
+
+- [ ] staging_smoke_command (required when staging_base_url is non-empty):
+- [ ] health_check_command (required when production_base_url is non-empty):
 
 ### Rollout
 

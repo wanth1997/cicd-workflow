@@ -42,17 +42,23 @@ Before pushing:
 
 ## Local Documentation Checks
 
-Stage new files, then run these two steps from the repository root. They use
-the [CI definition](../.github/workflows/ci.yml) to scan tracked files,
-including `.github/`, and resolve Markdown link paths. The secret scan reports
-the file and line of a suspected value. Review service-specific values
-against the policy above and check section anchors separately.
+Use this command from a trusted copy of the policy. Run it at the root of
+the checkout under review after staging new files. Git reads the two check
+definitions from the reviewed `v0.13.0` commit, and the checks scan the
+candidate checkout's tracked files, including `.github/`. To use a newer
+baseline, review both steps at that commit before changing the pinned SHA.
 
 ```bash
-ruby -ryaml -e '
-  steps = YAML.load_file(".github/workflows/ci.yml").fetch("jobs").fetch("validate").fetch("steps")
+set -o pipefail
+checks_commit=476af6b645a35bd8f636d81073943cbe23fb5fd1
+git show "${checks_commit}:.github/workflows/ci.yml" | ruby -ryaml -e '
+  steps = YAML.safe_load(STDIN.read).fetch("jobs").fetch("validate").fetch("steps")
   ["Check public safety boundary", "Check Markdown relative links"].each do |name|
     script = steps.find { |step| step["name"] == name }.fetch("run")
     abort(name) unless system("bash", "-c", script)
   end'
 ```
+
+The secret scan reports the file and line of a suspected value. The Markdown
+scan resolves file paths. Review service-specific values against the policy
+above and check section anchors separately.

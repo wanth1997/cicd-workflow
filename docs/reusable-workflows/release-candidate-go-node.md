@@ -27,8 +27,8 @@ wrappers that run automatically on protected `main` pushes can set it to
 `build-release` intentionally does not wait for `backend-full-tests`. The
 overall Release Candidate run is still unsuccessful if any full-test shard
 fails, so consumers must only deploy artifacts from successful Release
-Candidate runs. The reusable staging and production preflight workflows enforce
-that check when resolving a release run.
+Candidate runs. For a caller-supplied run ID, follow the workflow and branch
+checks in the [release run selection contract](../service-contract.md#release-run-selection).
 
 ## Inputs
 

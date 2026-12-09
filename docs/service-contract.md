@@ -76,6 +76,46 @@ module or workspace must be usable from that directory.
 | `frontend_lockfile` | PR CI, Release Candidate, Deploy Dry Run | NPM lockfile used for cache. |
 | `frontend_dir` | `pr-ci-node-python.yml`, `pr-ci-go-node.yml`, `release-candidate-go-node.yml` | Required layout input. Frontend commands start at the repository root and select their own working directory. |
 
+## Release run selection
+
+Deploy Staging and Production Preflight read artifacts from the caller's
+repository. With `release_run_id` empty, they select the latest successful
+run of `release_workflow_name` on `release_branch`. With an explicit ID,
+they require a `success` conclusion. The caller must verify that the ID
+belongs to the intended release workflow and branch before passing it.
+
+The same source check belongs to a caller supplying an explicit
+`staging_run_id`. Preflight checks that this run succeeded and looks for its
+unexpired proof artifact under the [staging run search limits](reusable-workflows/production-preflight-artifact.md#inputs).
+
+## Staging proof fields
+
+Production Preflight reads seven top-level fields from every
+`staging-proof.json`. With `require_remote_staging` enabled it also requires
+`remote_deployed`. This example shows all eight fields for a service-produced
+remote proof with no smoke check requested.
+
+```json
+{
+  "release_run_id": "<Release Candidate run ID>",
+  "workflow_run_id": "<Deploy Staging run ID>",
+  "release_id": "<manifest release_id>",
+  "git_sha": "<manifest git_sha>",
+  "alembic_head": "<manifest database.alembic_head>",
+  "deploy_target": "remote-ssh",
+  "remote_deployed": true,
+  "staging_smoke_requested": false
+}
+```
+
+Copy `release_id`, `git_sha`, and `database.alembic_head` from the release
+manifest. The migration revision is `alembic_head` at the root of the proof.
+`deploy_target` is either `runner-local` or `remote-ssh`. When
+`require_remote_staging` is enabled, preflight requires `remote-ssh` and
+the JSON boolean `true` for `remote_deployed`. The summary always reads
+`staging_smoke_requested` from the selected proof. Include the JSON boolean
+`false` when no smoke check was requested.
+
 ## Secret Boundary
 
 Store service secrets with the caller or on its target server. The

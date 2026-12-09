@@ -18,7 +18,7 @@ Public repository hosting reusable GitHub Actions workflows (`.github/workflows/
 
 ## 驗證命令
 
-文件變更執行[公開安全掃描與 Markdown 連結檢查](docs/public-repo-policy.md#local-documentation-checks)，章節錨點另行核對。
+審查文件時，從已審查的政策版本取得[公開安全掃描與 Markdown 連結檢查命令](docs/public-repo-policy.md#local-documentation-checks)，在待審版本的根目錄執行，章節錨點另行核對。
 
 Workflow 與 pool action 的檢查命令如下。
 
