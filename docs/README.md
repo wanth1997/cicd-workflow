@@ -30,4 +30,29 @@ Start with the public repository policy before contributing. To adopt a workflow
 
 The [Python PR CI wrapper](../examples/pr-ci-wrapper.yml) is a complete caller workflow. The [cookbook wrapper table](service-onboarding-cookbook.md#wrapper-範例索引) points to the other job examples and input tables.
 
-When first merging this index into an existing local checkout, use `git merge --no-overwrite-ignore <reviewed-ref>`. Earlier checkouts used this path for an ignored private draft. If Git reports a collision, move the draft to a private location outside the checkout and verify it is there before retrying the merge.
+## First local merge of this index
+
+Earlier checkouts may have a private draft at `docs/README.md`. Before the
+first merge that brings in this index, check the receiving checkout, whether
+the histories can fast-forward or have diverged. If the path exists and is
+untracked (including ignored files), move the draft to a private location
+outside the checkout and verify its contents against the original, for example
+with a checksum recorded before the move.
+
+Set `reviewed_ref` to the reviewed branch or commit. Run this block from the
+root of the receiving checkout. If it stops for a draft, preserve and verify
+the draft first, then rerun the block.
+
+```sh
+(
+  draft=docs/README.md
+  if [ -e "$draft" ] || [ -L "$draft" ]; then
+    tracked=$(git ls-files -- "$draft") || exit 1
+    if [ "$tracked" != "$draft" ]; then
+      printf '%s\n' "Stop before merging. Preserve the untracked $draft." >&2
+      exit 1
+    fi
+  fi
+  git merge --no-overwrite-ignore "${reviewed_ref:?Set reviewed_ref first}"
+)
+```

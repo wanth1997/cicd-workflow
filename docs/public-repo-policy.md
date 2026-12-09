@@ -44,9 +44,11 @@ Before pushing:
 
 Use this command from a trusted copy of the policy. Run it at the root of
 the checkout under review after staging new files. Git reads the two check
-definitions from the reviewed `v0.13.0` commit, and the checks scan the
-candidate checkout's tracked files, including `.github/`. To use a newer
-baseline, review both steps at that commit before changing the pinned SHA.
+definitions from the reviewed `v0.13.0` commit. Both scans run with
+`python3 -I -` to keep the candidate checkout off Python's import path.
+Their working directory stays at the candidate root so they can read its
+tracked files, including `.github/`. To use a newer baseline, review both
+steps at that commit before changing the pinned SHA.
 
 ```bash
 set -o pipefail
@@ -55,7 +57,9 @@ git show "${checks_commit}:.github/workflows/ci.yml" | ruby -ryaml -e '
   steps = YAML.safe_load(STDIN.read).fetch("jobs").fetch("validate").fetch("steps")
   ["Check public safety boundary", "Check Markdown relative links"].each do |name|
     script = steps.find { |step| step["name"] == name }.fetch("run")
-    abort(name) unless system("bash", "-c", script)
+    isolated = script.sub(/^python3 - <</, "python3 -I - <<")
+    abort("Unexpected Python launcher in #{name}") if isolated == script
+    abort(name) unless system("bash", "-c", isolated)
   end'
 ```
 
