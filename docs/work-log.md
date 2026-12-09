@@ -15,6 +15,18 @@
 ---
 -->
 
+## 2026-12-10 07:10 — 文件對照 workflow 校正
+
+**改動摘要：** 以 `.github/workflows/` 與 actions 的現行內容為準，校正 README、AGENTS、公開 repo 政策與各 workflow 使用說明（輸入、觸發條件、證據收集、部署 dry-run／staging／preflight 流程），補上合併批次分支前保護未追蹤私人草稿的步驟，本機文件檢查改用 `python3 -I -`；新增 `docs/README.md` 索引。workflow 與 action 檔本身未改。
+
+**修改的檔案：**
+- `README.md`、`AGENTS.md`、`docs/*.md` — 對齊現行 workflow 與 action。
+- `docs/public-repo-policy.md` — 本機檢查改以 `python3 -I -` 執行固定版本的掃描。
+- `docs/README.md` — 新增文件索引，含合併前保護未追蹤原稿的說明。
+- `docs/work-log.md` — 本次紀錄。
+
+**原因/備註：** 只動文件。Code review R1 NOT_READY（5 MAJOR）→ R2 NOT_READY（1 BLOCKER、1 MAJOR）→ R3 READY。範圍外（未修）：`.github/workflows/ci.yml:54,110` 以 `python3 -` 在待審目錄執行，可能載入目錄內模組，建議另案改為 `python3 -I -`。
+
 ## 2026-11-27 16:30 — pool-pick 只檢查主機 id 格式，預設主機改 win,ubuntu（v0.13.0）
 
 **改動摘要：** `pool-pick` 的主機 id 改成只檢查格式（小寫字母開頭的小寫字母與數字，不能是 `auto`、`pool`、`github`），不再寫死 `pc`／`srv`；`hosts` 預設改 `win,ubuntu`、`prefer` 預設 `ubuntu`（沒有時取第一個）；fixture、測試與 README 跟著改名。
