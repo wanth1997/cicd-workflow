@@ -2,7 +2,7 @@
 
 > Status: active reusable workflow for runner-local production preflight
 >
-> Last updated: 2026-11-22
+> Last updated: 2026-12-10 · [Workflow source](../../.github/workflows/production-preflight-artifact.yml)
 
 Reusable production preflight workflow for proving that a successful Release
 Candidate artifact matches a staging proof and can be installed on a GitHub
@@ -10,14 +10,15 @@ runner before a real production deploy.
 
 This workflow does not SSH to a server, run migrations, restart services, or
 deploy to production.
-Optional Telegram notifications use a caller-provided `telegram_bot_token`
-secret.
+The caller needs `actions: read` and `contents: read` to retrieve artifacts
+and check out its scripts.
 
 ## Jobs
 
 | Job | Purpose |
 |---|---|
-| `production-preflight` | Resolve Release Candidate and Deploy Staging runs, verify matching artifacts, install the release into a runner-local target, optionally run a confirmed read-only health check, and upload `production-preflight-<release_run_id>`. |
+| `production-preflight` | Resolve the release and staging runs, match their artifacts, install the release locally, optionally run a confirmed read-only health check, and upload preflight evidence. |
+| `notify-telegram` | Report the final status according to `telegram_notify_on`. |
 
 ## Inputs
 
@@ -25,8 +26,8 @@ secret.
 |---|---:|---|
 | `service_name` | yes | n/a |
 | `python_version` | yes | n/a |
-| `release_run_id` | no | empty, resolves latest successful release branch run |
-| `staging_run_id` | no | empty, resolves latest successful staging run with matching proof |
+| `release_run_id` | no | Empty selects the latest successful release run. See [automatic selection and caller checks for explicit IDs](../service-contract.md#release-run-selection). |
+| `staging_run_id` | no | Empty searches the 20 most recent successful `staging_workflow_name` runs on `release_branch` for an unexpired proof artifact for the selected release. Both automatic and explicit selection check only the first page of each run's artifacts. |
 | `release_workflow_name` | no | `Release Candidate` |
 | `staging_workflow_name` | no | `Deploy Staging` |
 | `release_branch` | no | `master` |
@@ -43,25 +44,21 @@ secret.
 | `telegram_chat_id` | no | empty, disables Telegram |
 | `telegram_notify_on` | no | `failure` |
 
-## Secrets
+The [reusable staging workflow](deploy-staging-artifact.md) produces runner-local
+proof. For a service-produced remote proof, use the [required staging proof fields](../service-contract.md#staging-proof-fields),
+including the flag read by the preflight summary.
 
-| Secret | Required | Purpose |
-|---|---:|---|
-| `telegram_bot_token` | no | Service repo Telegram bot token used only when `telegram_chat_id` is set. |
+<a name="secrets"></a>
 
 ## Telegram Notifications
 
-When enabled, the final `notify-telegram` job sends one concise status message
-with repo, stage, workflow, status, branch, commit title plus short SHA, job
-result, related Release Candidate and Deploy Staging run URLs, action guidance,
-and the current GitHub Run URL. `telegram_notify_on` accepts `failure`,
-`always`, or `never`.
+For the optional `telegram_bot_token` secret and delivery rules, see the
+[shared notification contract](../service-contract.md#telegram-notifications).
 
 ## Outputs
 
-This workflow uploads:
-
-- `production-preflight-<release_run_id>`
+The artifact name is `<preflight_artifact_prefix><release_run_id>`.
+With the default prefix it is `production-preflight-<release_run_id>`.
 
 The artifact contains:
 
@@ -93,7 +90,10 @@ jobs:
 
   production-preflight:
     needs: production-gate
-    uses: wanth1997/cicd-workflow/.github/workflows/production-preflight-artifact.yml@v0.11.1
+    permissions:
+      actions: read
+      contents: read
+    uses: wanth1997/cicd-workflow/.github/workflows/production-preflight-artifact.yml@v0.13.0
     with:
       service_name: ppclub
       python_version: "3.11"

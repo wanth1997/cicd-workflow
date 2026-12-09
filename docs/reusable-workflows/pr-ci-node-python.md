@@ -2,7 +2,7 @@
 
 > Status: active reusable workflow
 >
-> Last updated: 2026-11-22
+> Last updated: 2026-12-10 · [Workflow source](../../.github/workflows/pr-ci-node-python.yml)
 
 Reusable PR CI workflow for a service with:
 
@@ -11,9 +11,6 @@ Reusable PR CI workflow for a service with:
 - ephemeral PostgreSQL migration check
 - service-owned test scripts
 - optional full backend test shards for PR merge gates
-
-The workflow has no built-in secrets and no deploy behavior. Optional Telegram
-notifications use a caller-provided `telegram_bot_token` secret.
 
 ## Jobs
 
@@ -24,6 +21,7 @@ notifications use a caller-provided `telegram_bot_token` secret.
 | `backend-full-tests` | Optionally run full backend test shards from `backend_full_shards_json`. |
 | `backend-migration` | Run fresh PostgreSQL migration and schema drift check. |
 | `frontend-checks` | Run frontend install / lint / tests / build through a service-owned script. |
+| `notify-telegram` | Report the final status according to `telegram_notify_on`. |
 
 ## Inputs
 
@@ -51,18 +49,12 @@ notifications use a caller-provided `telegram_bot_token` secret.
 | `telegram_chat_id` | no | empty, disables Telegram |
 | `telegram_notify_on` | no | `failure` |
 
-## Secrets
-
-| Secret | Required | Purpose |
-|---|---:|---|
-| `telegram_bot_token` | no | Service repo Telegram bot token used only when `telegram_chat_id` is set. |
+<a name="secrets"></a>
 
 ## Telegram Notifications
 
-When enabled, the final `notify-telegram` job sends one concise status message
-with repo, stage, workflow, status, branch, commit title plus short SHA, job
-results, action guidance, and the GitHub Run URL. `telegram_notify_on` accepts
-`failure`, `always`, or `never`.
+For the optional `telegram_bot_token` secret and delivery rules, see the
+[shared notification contract](../service-contract.md#telegram-notifications).
 
 ## Output Artifacts
 
