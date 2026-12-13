@@ -28,6 +28,10 @@ Rules, in order:
    is full the run queues on the one with the smallest backlog (a tie goes
    to `prefer`), unless max-backlog is set and reached. No candidate:
    GitHub-hosted, with each host's reason. An unknown fill fails the step.
+   With slowdown set, fill is not used: each candidate's finish is
+   ceil((busy + queued + heavy-jobs) / slots) x its factor (main class), the
+   smallest finish takes the run (a tie goes to `prefer`), and max-backlog
+   applies as before when every candidate is full, to the host picked.
 7. pool, or a host id: fixed. A stale or not accepting host is still
    picked (the jobs wait) as long as its status is readable, it lists this
    repository and it has the slots; pool picks among the accepting hosts
@@ -38,6 +42,7 @@ responses nor their headers are printed. It is removed from the environment
 of every process this script starts.
 """
 import datetime
+import decimal
 import email.utils
 import json
 import os
@@ -57,6 +62,8 @@ RESERVED_IDS = ("auto", "pool", "github")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 STATES = ("accepting", "paused", "held", "draining")
 FILLS = ("spread", "prefer")
+SLOWDOWN_MIN, SLOWDOWN_MAX = decimal.Decimal(1), decimal.Decimal(10)
+FACTOR_RE = re.compile(r"^[0-9]{1,2}(?:\.[0-9]{1,2})?$")
 TRUSTED_VISIBILITY = ("private", "internal")
 PER_PAGE = 100
 MAX_PAGES = 5
@@ -107,6 +114,25 @@ def runs_on_value(text, name):
     return json.dumps(text)
 
 
+def read_slowdown(text, hosts):
+    """slowdown: '' -> None, else {host: Decimal factor} for every host (1 when not listed)."""
+    if not text:
+        return None
+    usage = ("slowdown must be empty or <host>=<factor>[,<host>=<factor>...] with each host one of "
+             f"{', '.join(hosts)} at most once and each factor a decimal from 1.0 to 10.0 "
+             "(at most two decimal places)")
+    factors = {}
+    for item in text.split(","):
+        host, sep, factor = (part.strip() for part in item.partition("="))
+        if not sep or host not in hosts or host in factors or not FACTOR_RE.match(factor):
+            raise InputError(usage)
+        value = decimal.Decimal(factor)
+        if not SLOWDOWN_MIN <= value <= SLOWDOWN_MAX:
+            raise InputError(usage)
+        factors[host] = value
+    return {h: factors.get(h, decimal.Decimal("1.0")) for h in hosts}
+
+
 def read_inputs():
     raw_mode = env("POOL_MODE") or "auto"
     hosts = split_list(env("POOL_HOSTS") or "win,ubuntu")
@@ -131,6 +157,10 @@ def read_inputs():
     max_backlog = env("POOL_MAX_BACKLOG")
     if max_backlog and not re.fullmatch(r"[0-9]{1,6}", max_backlog):
         raise InputError("max-backlog must be empty or a non-negative integer")
+    slowdown = read_slowdown(env("POOL_SLOWDOWN"), hosts)
+    heavy_jobs = env("POOL_HEAVY_JOBS") or "1"
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", heavy_jobs):
+        raise InputError("heavy-jobs must be empty or a positive integer")
     group = env("POOL_RUNNER_GROUP_ID")
     status_repo = env("POOL_STATUS_REPO")
     if raw_mode != "github" and not REPO_RE.match(status_repo):
@@ -146,6 +176,8 @@ def read_inputs():
         "prefer": prefer,
         "fill": fill,
         "max_backlog": int(max_backlog) if max_backlog else None,
+        "slowdown": slowdown,
+        "heavy_jobs": int(heavy_jobs),
         "group": group,
         "status_repo": status_repo,
         "repository": repository,
@@ -380,8 +412,46 @@ def order(hosts, key, cfg):
     return sorted(hosts, key=lambda h: (key(h), h["host"] != cfg["prefer"], rank[h["host"]]))
 
 
+def show(number):
+    """A Decimal with at least one decimal place and no trailing zeros past it: 11.0, 3.75."""
+    text = f"{number:f}"
+    if "." not in text:
+        return text + ".0"
+    text = text.rstrip("0")
+    return text + "0" if text.endswith(".") else text
+
+
+def finish(h, cfg):
+    """Rounds of main-class slots until this run's jobs are done there, scaled by the host's factor."""
+    main = cfg["main"]
+    slots = h["slots"][main]
+    ahead = slots - h["free"][main]   # busy + queued
+    rounds = -(-(ahead + cfg["heavy_jobs"]) // slots)
+    return rounds * cfg["slowdown"][h["host"]]
+
+
+def choose_slowdown(cands, cfg, honour_backlog):
+    """Rule 6 with slowdown: the smallest finish; max-backlog when every candidate is full."""
+    main = cfg["main"]
+    ranked = order(cands, lambda h: finish(h, cfg), cfg)
+    best = ranked[0]
+    parts = [f"{best['host']} finish {show(finish(best, cfg))}"]
+    for prev, h in zip(ranked, ranked[1:]):
+        sign = "=" if finish(h, cfg) == finish(prev, cfg) else "<"
+        parts.append(f"{sign} {h['host']} {show(finish(h, cfg))}")
+    reason = " ".join(parts) + " (slowdown)"
+    if all(h["free"][main] <= 0 for h in cands):
+        waiting = -best["free"][main] + 1   # jobs waiting for a slot there, this run included
+        if honour_backlog and cfg["max_backlog"] is not None and waiting > cfg["max_backlog"]:
+            return None, (f"pool full: {waiting} job(s) would wait on {best['host']}, "
+                          f"over max-backlog {cfg['max_backlog']} ({reason})")
+    return best, reason
+
+
 def choose(cands, cfg, honour_backlog):
     """-> (host, reason) or (None, reason) for a backlog fallback."""
+    if cfg["slowdown"] is not None:
+        return choose_slowdown(cands, cfg, honour_backlog)
     main = cfg["main"]
     roomy = [h for h in cands if h["free"][main] > 0]
     if cfg["fill"] == "prefer":

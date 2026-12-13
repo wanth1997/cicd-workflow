@@ -98,6 +98,14 @@ For valid inputs it applies these rules in order.
    this run included, would wait there. No candidate: GitHub-hosted, and the
    warning names each host's reason (offline and for how long, paused, held,
    draining, repo not in repos, no slot of a class).
+   With `slowdown` set, `fill` is not used: each candidate's finish is
+   `ceil((busy + queued + heavy-jobs) / slots) × factor` on the main class,
+   and the smallest finish takes the run (a tie goes to `prefer`, then to
+   the order of `hosts`), whether or not that host has a free slot. The
+   reason lists every candidate's finish, best first, for example
+   `ubuntu finish 11.0 < win 14.0 (slowdown)`. `max-backlog` still applies
+   only when every candidate is full, to the jobs that would wait on the
+   host picked.
 7. Fixed modes. A host id: that host even when it is offline, paused, held
    or draining (the jobs wait; a warning says so), as long as its status is
    readable, it lists this repository and it has a slot of every class;
@@ -119,7 +127,9 @@ it, "Re-run all jobs" picks again.
 | `classes` | `heavy,light` | classes the workflow uses |
 | `github-heavy`, `github-light` | `ubuntu-latest` | GitHub-hosted `runs-on`: a label or a JSON array of labels |
 | `prefer` | `ubuntu` if listed, otherwise the first of `hosts` | Wins ties and takes the first free slot with `fill: prefer`. See rule 7 for fixed-mode eligibility. |
-| `fill` | `spread` when empty | `spread`: most free slots first; `prefer`: `prefer` first while it has a free slot (rule 6); anything else fails the step |
+| `fill` | `spread` when empty | `spread`: most free slots first; `prefer`: `prefer` first while it has a free slot (rule 6); not used when `slowdown` is set; anything else fails the step |
+| `slowdown` | empty | Empty: `fill` decides (rule 6). `<host>=<factor>[,<host>=<factor>]`: each host from `hosts` at most once, factor a decimal from 1.0 to 10.0 with at most two decimal places, a host not listed is 1.0; `auto` and `pool` pick the smallest finish (rule 6). Usually `vars.POOL_SLOWDOWN`. Anything else fails the step. |
+| `heavy-jobs` | `1` when empty | Main-class jobs this run expects, a positive integer (up to six digits); used only with `slowdown`. Anything else fails the step. |
 | `max-backlog` | empty | An empty input allows unlimited queuing. With a limit of N (up to six decimal digits), `auto` selects GitHub-hosted if more than N jobs would wait, including this run. |
 | `runner-group-id` | none, required for a pool pick | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID selects GitHub-hosted. |
 | `pr-head-repo` | `github.event.pull_request.head.repo.full_name` | head repository of a pull request |
@@ -130,6 +140,46 @@ it, "Re-run all jobs" picks again.
 | `runner` | `win`, `ubuntu`, ... or `github` |
 | `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, or the GitHub-hosted value |
 | `reason` | one line: why |
+
+#### Overflow with `slowdown`
+
+A repository whose runs are slower on one host can let `pool-pick` weigh
+that host's queue against the slowdown instead of pinning itself to the
+faster host. For example, a run with nine heavy jobs that takes 2.2 times
+as long on `ubuntu` as on `win`:
+
+```yaml
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      runs_on_heavy: ${{ steps.pick.outputs.runs_on_heavy }}
+    steps:
+      - id: pick
+        uses: wanth1997/cicd-workflow/.github/actions/pool-pick@<full commit SHA>
+        with:
+          mode: ${{ vars.POOL_RUNNER }}
+          token: ${{ secrets.POOL_PICK_TOKEN }}
+          status-repo: example-org/pool-status
+          runner-group-id: "42"
+          prefer: win
+          slowdown: ${{ vars.POOL_SLOWDOWN }}   # ubuntu=2.2
+          heavy-jobs: "9"
+  test:
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.runs_on_heavy) }}
+    timeout-minutes: ${{ needs.pick.outputs.runner == 'ubuntu' && 90 || 35 }}
+    steps:
+      - run: echo "Running on $RUNNER_NAME"
+```
+
+With 2 heavy slots on each host and `ubuntu` idle, `ubuntu`'s finish is
+`ceil(9 / 2) × 2.2 = 11.0`. The run stays on `win` while `win`'s finish is
+smaller: idle (5.0), 2 busy (6.0), 2 busy and 9 queued (10.0). With 2 busy
+and 16 queued (14.0) it goes to `ubuntu`. The whole run goes to the one
+host picked; give its jobs a timeout that fits the slower host, as above,
+by reading the `runner` output. `hosts` must still list both hosts.
 
 The step writes the pick line `pool-pick: <mode> picks <runner>: <reason>`
 whole into a notice (a warning for a fallback or a host that is not ready)
