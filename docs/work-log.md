@@ -15,6 +15,16 @@
 ---
 -->
 
+## 2026-12-13 08:30 — pool-pick 依預估完成時間溢出到較慢主機（v0.14.0）
+
+**改動摘要：** `pool-pick` 新增 `slowdown`（`vars.POOL_SLOWDOWN`，`host=factor`）與 `heavy-jobs`；設了 slowdown 時以 `ceil((busy+queued+heavy-jobs)/slots) × factor` 取最小者，平手給 prefer，全滿時 max-backlog 照舊。沒設時行為與 v0.13.0 相同。
+
+**修改的檔案：**
+- `.github/actions/pool-pick/{pick.py,action.yml,test.sh}` — 新規則、輸入驗證、+68 cases（共 259）。
+- `README.md`、`docs/project-brief.md` — 規則說明、caller 範例（依 runner 放寬 timeout）、版本改為 v0.14.0。
+
+**原因/備註：** WAN-1791（Wan D362）：Windows PC 排滿時，linkcourt CI 溢出到 Ubuntu PC。slowdown 列出不在 hosts 的主機會失敗，切換的 repo 要一起拿掉 `POOL_HOSTS`。
+
 ## 2026-12-10 07:10 — 文件對照 workflow 校正
 
 **改動摘要：** 以 `.github/workflows/` 與 actions 的現行內容為準，校正 README、AGENTS、公開 repo 政策與各 workflow 使用說明（輸入、觸發條件、證據收集、部署 dry-run／staging／preflight 流程），補上合併批次分支前保護未追蹤私人草稿的步驟，本機文件檢查改用 `python3 -I -`；新增 `docs/README.md` 索引。workflow 與 action 檔本身未改。
