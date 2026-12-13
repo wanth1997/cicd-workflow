@@ -269,7 +269,7 @@ onboarding cookbook, workflow references, and caller examples in reading order.
 Pin reusable workflows to a release tag that includes the inputs your caller uses.
 
 ```yaml
-uses: wanth1997/cicd-workflow/.github/workflows/pr-ci-node-python.yml@v0.13.0
+uses: wanth1997/cicd-workflow/.github/workflows/pr-ci-node-python.yml@v0.14.0
 ```
 
 Pin the two [pool actions](#pool-actions) to the release's full 40-character commit SHA.

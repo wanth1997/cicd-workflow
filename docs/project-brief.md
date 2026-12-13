@@ -12,7 +12,7 @@
 
 ## 目前狀態
 
-本版文件對應 release tag `v0.13.0`。Python Release Candidate 自 `v0.12.0` 起支援略過已驗證的 migration 或 frontend 檢查。`v0.13.0` 的 `pool-pick` 預設讀取 `win,ubuntu`，並支援符合格式的自訂 host id。[Workflow 規格索引](README.md#reusable-workflows)與 [pool actions 說明](../README.md#pool-actions)列出各自的輸入、輸出與適用條件。
+本版文件對應 release tag `v0.14.0`。Python Release Candidate 自 `v0.12.0` 起支援略過已驗證的 migration 或 frontend 檢查。`v0.13.0` 的 `pool-pick` 預設讀取 `win,ubuntu`，並支援符合格式的自訂 host id。`v0.14.0` 的 `pool-pick` 新增 `slowdown`／`heavy-jobs`，依預估完成時間溢出到較慢的主機（沒設時與 v0.13.0 相同）。[Workflow 規格索引](README.md#reusable-workflows)與 [pool actions 說明](../README.md#pool-actions)列出各自的輸入、輸出與適用條件。
 
 ## 重要決策
 
