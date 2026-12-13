@@ -643,6 +643,156 @@ for bad in Prefer most spread,prefer fill; do
   no_lookup "fill $bad"
 done
 
+### Rule 6, slowdown: the smallest finish = ceil((busy + queued + heavy-jobs) / slots) x factor.
+# wantr CASE RUNNER REASON: want, and the reason output is exactly REASON.
+wantr() {
+  want "$1" "$2"
+  [[ "$reason" == "$3" ]] || fail "$1: reason '$reason', want '$3'"
+}
+# The overflow examples: slots 2, heavy-jobs 9, ubuntu 2.2 times slower and idle.
+sd=(POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win)
+reset
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]'
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0'
+pick "${sd[@]}"
+wantr "slowdown: win idle" win "win finish 5.0 < ubuntu 11.0 (slowdown)"
+says "slowdown: win idle" notice "pool-pick: auto picks win: win finish 5.0 < ubuntu 11.0 (slowdown)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2'
+pick "${sd[@]}"
+wantr "slowdown: win busy 2" win "win finish 6.0 < ubuntu 11.0 (slowdown)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=9'
+pick "${sd[@]}"
+wantr "slowdown: win busy 2, queued 9" win "win finish 10.0 < ubuntu 11.0 (slowdown)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=16'
+pick "${sd[@]}"
+wantr "slowdown: win busy 2, queued 16 overflows" ubuntu "ubuntu finish 11.0 < win 14.0 (slowdown)"
+says "slowdown overflow" notice "pool-pick: auto picks ubuntu: ubuntu finish 11.0 < win 14.0 (slowdown)"
+[[ "$heavy" == '"pool-ubuntu-heavy"' && "$light" == '"pool-ubuntu-light"' ]] || fail "slowdown overflow: runs_on $(cat "$tmp/out")"
+# ubuntu already runs a 9-job run (busy 2, queued 7): win overflows at a backlog of 30.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=7'
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=27'
+pick "${sd[@]}"
+wantr "slowdown: ubuntu busy with 9, win backlog 29" win "win finish 19.0 < ubuntu 19.8 (slowdown)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=28'
+pick "${sd[@]}"
+wantr "slowdown: ubuntu busy with 9, win backlog 30" ubuntu "ubuntu finish 19.8 < win 20.0 (slowdown)"
+pick "${sd[@]}" POOL_MAX_BACKLOG=8
+wantr "slowdown, full: max-backlog 8, 8 would wait on ubuntu" ubuntu "ubuntu finish 19.8 < win 20.0 (slowdown)"
+pick "${sd[@]}" POOL_MAX_BACKLOG=7
+wantr "slowdown, full: max-backlog 7" github \
+  "pool full: 8 job(s) would wait on ubuntu, over max-backlog 7 (ubuntu finish 19.8 < win 20.0 (slowdown))"
+# A tie goes to prefer, compared exactly (5 x 2.2 is 11, not 11.000000000000002).
+reset
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]'
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=10'
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win
+wantr "slowdown tie to prefer win" win "win finish 11.0 = ubuntu 11.0 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9
+wantr "slowdown tie to the default prefer ubuntu" ubuntu "ubuntu finish 11.0 = win 11.0 (slowdown)"
+# heavy-jobs defaults to 1; a factor shows its decimals; a host not listed is 1.0.
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2'
+pick POOL_SLOWDOWN=ubuntu=2.2
+wantr "slowdown, heavy-jobs empty is 1" win "win finish 2.0 < ubuntu 2.2 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=1
+wantr "slowdown, heavy-jobs 1" win "win finish 2.0 < ubuntu 2.2 (slowdown)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0'
+pick POOL_SLOWDOWN=ubuntu=1.25 POOL_HEAVY_JOBS=5
+wantr "slowdown, two decimals" win "win finish 3.0 < ubuntu 3.75 (slowdown)"
+pick POOL_SLOWDOWN='win=1.5 , ubuntu=1.25' POOL_HEAVY_JOBS=5
+wantr "slowdown, both hosts listed, spaces" ubuntu "ubuntu finish 3.75 < win 4.5 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=10 POOL_HEAVY_JOBS=1
+wantr "slowdown, factor 10" win "win finish 1.0 < ubuntu 10.0 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=1.0 POOL_HEAVY_JOBS=1
+wantr "slowdown, factor 1.0: a tie to prefer ubuntu" ubuntu "ubuntu finish 1.0 = win 1.0 (slowdown)"
+# slowdown replaces fill: prefer ubuntu with free slots still loses on finish.
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_FILL=prefer
+wantr "slowdown replaces fill prefer" win "win finish 5.0 < ubuntu 11.0 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_MODE=pool
+wantr "slowdown, mode pool" win "win finish 5.0 < ubuntu 11.0 (slowdown)"
+# A third host: every finish in the reason, best first.
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]'
+pick POOL_HOSTS=win,ubuntu,ubuntu2 POOL_SLOWDOWN=ubuntu=2.2,ubuntu2=3 POOL_HEAVY_JOBS=9
+wantr "slowdown, three hosts" win "win finish 5.0 < ubuntu 11.0 < ubuntu2 15.0 (slowdown)"
+rm -f "$tmp/var-ubuntu2.body"
+# The main class is light for a light-only workflow.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=1'
+pick POOL_CLASSES=light POOL_SLOWDOWN=ubuntu=2.2
+wantr "slowdown, light only" win "win finish 1.0 < ubuntu 2.2 (slowdown)"
+# max-backlog as before when every candidate is full, on the host picked; mode pool ignores it.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=3'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
+pick POOL_SLOWDOWN=ubuntu=2.2
+wantr "slowdown, full" win "win finish 3.0 < ubuntu 4.4 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=4
+wantr "slowdown, full, max-backlog 4, 4 would wait on win" win "win finish 3.0 < ubuntu 4.4 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=3
+wantr "slowdown, full, max-backlog 3" github \
+  "pool full: 4 job(s) would wait on win, over max-backlog 3 (win finish 3.0 < ubuntu 4.4 (slowdown))"
+says "slowdown max-backlog" warning "pool-pick: auto picks github: pool full: 4 job(s) would wait on win"
+[[ "$heavy" == '"ubuntu-latest"' ]] || fail "slowdown max-backlog: runs_on_heavy $heavy"
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=0 POOL_MODE=pool
+wantr "slowdown, mode pool ignores max-backlog" win "win finish 3.0 < ubuntu 4.4 (slowdown)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0'
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=0 POOL_HEAVY_JOBS=9
+wantr "slowdown, win has room: max-backlog does not apply" win "win finish 5.0 < ubuntu 13.2 (slowdown)"
+pick POOL_SLOWDOWN=win=3 POOL_MAX_BACKLOG=0 POOL_HEAVY_JOBS=9
+wantr "slowdown picks full ubuntu while win has room: max-backlog does not apply" ubuntu \
+  "ubuntu finish 6.0 < win 15.0 (slowdown)"
+# The other rules stay: candidates, pinned hosts, no candidate.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0' 'state="held"'
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9
+wantr "slowdown: win held is not a candidate" ubuntu "ubuntu finish 11.0 (slowdown)"
+var win status-valid-win-accepting.json 121 'classes.heavy.slots=2' 'classes.heavy.busy=0'
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9
+wantr "slowdown: win stale is not a candidate" ubuntu "ubuntu finish 11.0 (slowdown)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=16'
+var ubuntu status-valid-ubuntu-accepting.json 10
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9
+wantr "slowdown: ubuntu does not list the repository" win "win finish 14.0 (slowdown)"
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_MODE=ubuntu
+wantr "slowdown does not move a pinned host" github "pinned host ubuntu: repo not in repos"
+var win status-valid-win-accepting.json 10 'repos=["pool-canary"]'
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9
+want "slowdown, no candidate" github
+says "slowdown, no candidate" warning "no pool host can take the run: win: repo not in repos; ubuntu: repo not in repos"
+reset
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_MODE=win
+wantr "slowdown, pinned win" win "pinned to win (0 free heavy slot(s))"
+pick POOL_SLOWDOWN=ubuntu=2.2 GITHUB_ACTOR='dependabot[bot]'
+want "slowdown, untrusted" github
+no_lookup "slowdown, untrusted"
+# Without slowdown heavy-jobs changes nothing: the v0.13.0 picks and reasons.
+reset
+pick POOL_HEAVY_JOBS=9
+wantr "heavy-jobs without slowdown" ubuntu "ubuntu has 2 free heavy slot(s)"
+pick POOL_SLOWDOWN= POOL_HEAVY_JOBS=9 POOL_FILL=prefer POOL_PREFER=win
+wantr "heavy-jobs without slowdown, fill prefer, win full" ubuntu "ubuntu has 2 free heavy slot(s)"
+var win status-valid-win-accepting.json 10 'classes.heavy.queued=2'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
+pick POOL_HEAVY_JOBS=9 POOL_MAX_BACKLOG=1
+wantr "heavy-jobs without slowdown, max-backlog" github "pool full: 2 job(s) would wait on ubuntu, over max-backlog 1"
+# A malformed slowdown or heavy-jobs fails before anything is read.
+for bad in ubuntu ubuntu= =2 ubuntu=0.5 ubuntu=0.99 ubuntu=10.01 ubuntu=11 ubuntu=2.234 ubuntu=2. ubuntu=.5 \
+  ubuntu=1e1 ubuntu=nan ubuntu=-2 ubuntu=+2 'ubuntu=2,' ',ubuntu=2' ubuntu:2 'ubuntu=2;win=1' ubuntu=2.2,ubuntu=3 \
+  mac=2 Ubuntu=2 github=2 'ubuntu=2 2' ubuntu=２; do
+  pick POOL_SLOWDOWN="$bad" POOL_HEAVY_JOBS=9
+  cases=$((cases + 1))
+  [[ "$code" == 1 && -z "$got" ]] || fail "slowdown '$bad' was accepted: exit $code, runner '$got'"
+  grep -qF '::error title=pool-pick::slowdown must be empty or <host>=<factor>[,<host>=<factor>...] with each host one of win, ubuntu' <<<"$out" ||
+    fail "slowdown '$bad': no slowdown error"$'\n'"$out"
+  no_lookup "slowdown '$bad'"
+done
+for bad in 0 -1 1.5 nine 01 1234567 ' 9x' ９; do
+  pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS="$bad"
+  cases=$((cases + 1))
+  [[ "$code" == 1 && -z "$got" ]] || fail "heavy-jobs '$bad' was accepted: exit $code, runner '$got'"
+  grep -qF '::error title=pool-pick::heavy-jobs must be empty or a positive integer' <<<"$out" ||
+    fail "heavy-jobs '$bad': no heavy-jobs error"$'\n'"$out"
+  no_lookup "heavy-jobs '$bad'"
+done
+
 ### Rule 7: fixed modes.
 reset
 pick POOL_MODE=win
