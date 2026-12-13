@@ -37,7 +37,15 @@ inputs:
     required: false
     default: ""
   fill:
-    description: "Fill order for auto and pool. spread (also when empty): the host with the most free main-class slots, a tie to prefer. prefer: prefer takes the run while it has a free main-class slot, then the most free slots; a full pool queues on the smallest backlog either way. Anything else fails the step."
+    description: "Fill order for auto and pool. spread (also when empty): the host with the most free main-class slots, a tie to prefer. prefer: prefer takes the run while it has a free main-class slot, then the most free slots; a full pool queues on the smallest backlog either way. Anything else fails the step. Not used when slowdown is set."
+    required: false
+    default: ""
+  slowdown:
+    description: "Empty (the default): fill decides. <host>=<factor>[,<host>=<factor>], hosts from hosts, factor 1.0 to 10.0 (at most two decimals; a host not listed is 1.0): auto and pool pick the candidate with the smallest finish = ceil((busy + queued + heavy-jobs) / slots) x factor on the main class, a tie to prefer. Usually vars.POOL_SLOWDOWN. A malformed value fails the step."
+    required: false
+    default: ""
+  heavy-jobs:
+    description: "Main-class jobs this run expects (a positive integer, 1 when empty); used by slowdown only."
     required: false
     default: ""
   max-backlog:
@@ -87,6 +95,8 @@ runs:
         POOL_PREFER: ${{ inputs.prefer }}
         POOL_FILL: ${{ inputs.fill }}
         POOL_MAX_BACKLOG: ${{ inputs.max-backlog }}
+        POOL_SLOWDOWN: ${{ inputs.slowdown }}
+        POOL_HEAVY_JOBS: ${{ inputs.heavy-jobs }}
         POOL_RUNNER_GROUP_ID: ${{ inputs.runner-group-id }}
         POOL_PR_HEAD_REPO: ${{ inputs.pr-head-repo }}
         POOL_REPO_VISIBILITY: ${{ inputs.repository-visibility }}
