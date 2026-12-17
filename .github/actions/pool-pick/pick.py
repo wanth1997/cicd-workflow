@@ -36,8 +36,9 @@ Rules, in order:
    picked (the jobs wait) as long as its status is readable, it lists this
    repository and it has the slots; pool picks among the accepting hosts
    first, else `prefer`.
-8. Fast lane: only when a host that rule 6 or 7 may pick is fresh and
-   accepting, serves this run, and its status has a valid `fast`, the
+8. Fast lane: only when a host that rule 6 or 7 may read is fresh and
+   accepting, lists this repository, has a slot of every class but heavy
+   (0 heavy slots: an xl job borrows them), and has a valid `fast`, the
    variable POOL_FAST_LANE of the status repo is read (pool/docs/status.md
    "Fast lane"). A run whose repository and branch are the mark's goes to
    such a host, also when its heavy slots are full, and runs_on_heavy is
@@ -444,8 +445,12 @@ def run_branch():
 
 def fast_lane(client, cfg, hosts):
     """-> (host, label, note) when the fast lane takes the run, else (None, None, note);
-    note is None when no host serves the fast label (the mark is then not read)."""
-    served = [h for h in hosts if h["fast"] and "heavy" in cfg["classes"] and eligible(h, cfg)
+    note is None when no host serves the fast label (the mark is then not read).
+
+    Not eligible(): heavy slots 0 is an xl job borrowing them all (status-v1
+    "Admission"), and a valid `fast` already says the host serves heavy jobs."""
+    served = [h for h in hosts if h["fast"] and "heavy" in cfg["classes"] and h["listed"]
+              and all(h["slots"][c] > 0 for c in cfg["classes"] if c != "heavy")
               and h["fresh"] and h["state"] == "accepting"]
     if not served:
         return None, None, None

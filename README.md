@@ -123,7 +123,8 @@ For valid inputs it applies these rules in order.
    branch of a pull request, otherwise `github.ref_name`; read from the
    step's `GITHUB_HEAD_REF` and `GITHUB_REF_NAME`, never through an
    expression) goes to such a
-   host even when its heavy slots are full (the pool runs it next), ahead
+   host even when its heavy slots are full (the pool runs it next), also
+   when `classes.heavy.slots` is 0 because an `xl` job borrows them, ahead
    of `max-backlog`, `slowdown` and `fill`. Its `runs_on_heavy` is that
    status's `fast.label` (`pool-<host>-heavy-fast`); `runs_on_light` stays
    `pool-<host>-light`. Anything else keeps the pick of rules 6 and 7: a

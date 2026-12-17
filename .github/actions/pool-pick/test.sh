@@ -44,7 +44,8 @@ if [[ -f "$FAKE_DIR/$route.status" ]]; then status="$(cat "$FAKE_DIR/$route.stat
 if [[ "$status" == fail ]]; then exit 7; fi
 if [[ -f "$FAKE_DIR/$route.body" ]]; then cp "$FAKE_DIR/$route.body" "$out"; else
   printf '{"message":"Not Found"}' > "$out"; status=404; fi
-printf 'HTTP/2 %s\r\ndate: %s\r\n\r\n' "$status" "$FAKE_DATE" > "$head"
+if [[ -n "${FAKE_NO_DATE:-}" ]]; then printf 'HTTP/2 %s\r\n\r\n' "$status" > "$head"; else
+  printf 'HTTP/2 %s\r\ndate: %s\r\n\r\n' "$status" "$FAKE_DATE" > "$head"; fi
 printf '%s' "$status"
 EOF
 chmod +x "$tmp/bin/curl"
@@ -1149,6 +1150,23 @@ for when in "Fri, 18 Dec 2026 09:55:00 GMT:fast" "Fri, 18 Dec 2026 09:54:59 GMT:
     lane "at $fake_date" "${when#* GMT:}"
   fi
 done
+# Without a Date header the runner's clock decides, as for the status age.
+iso() { python3 -I -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime(sys.argv[2]))' "$1" "$2"; }
+now_s="$(python3 -I -c 'import time; print(int(time.time()))')"
+fake_date="$(iso "$now_s" '%a, %d %b %Y %H:%M:%S GMT')"
+fast_reset
+until_ok="$(iso $((now_s + 3600)) %Y-%m-%dT%H:%M:%SZ)"
+mark fast-lane-valid.json "since=\"$(iso $((now_s - 3600)) %Y-%m-%dT%H:%M:%SZ)\"" "until=\"$until_ok\""
+pick "${marked[@]}" FAKE_NO_DATE=1
+want "no Date header, in force by the runner's clock" win
+[[ "$heavy" == '"pool-win-heavy-fast"' ]] || fail "no Date header, in force: runs_on_heavy $heavy"
+grep -qxF "pool-pick fast lane: marked until $until_ok: runs_on_heavy is pool-win-heavy-fast" <<<"$out" ||
+  fail "no Date header, in force: no fast lane line"$'\n'"$out"
+until_past="$(iso $((now_s - 60)) %Y-%m-%dT%H:%M:%SZ)"
+mark fast-lane-valid.json "since=\"$(iso $((now_s - 3600)) %Y-%m-%dT%H:%M:%SZ)\"" "until=\"$until_past\""
+pick "${marked[@]}" FAKE_NO_DATE=1
+plain "no Date header, ended by the runner's clock" ubuntu
+lane "no Date header, ended by the runner's clock" "ended: until $until_past"
 fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
 
 # Only a fresh, accepting host that serves this run and has fast gets the label,
@@ -1158,7 +1176,7 @@ var win status-valid-win-accepting.json 10
 pick "${marked[@]}"
 plain "no host has fast (before the install, after a rollback)" ubuntu
 no_mark_read "no host has fast"
-for patch in 'state="held"' 'state="paused"' 'state="draining"' 'repos=["pool-canary"]' 'classes.heavy.slots=0'; do
+for patch in 'state="held"' 'state="paused"' 'state="draining"' 'repos=["pool-canary"]'; do
   var win status-valid-win-fast.json 10 "$patch"
   pick "${marked[@]}"
   plain "win with fast, $patch" ubuntu
@@ -1168,6 +1186,45 @@ var win status-valid-win-fast.json 121
 pick "${marked[@]}"
 plain "win with fast, offline" ubuntu
 no_mark_read "win with fast, offline"
+# Heavy slots 0 is an xl job borrowing them all (status.md "Admission"), not a
+# host without heavy: the marked run still takes win's fast label, the next free
+# one. Without a mark for this run the pick is the one without `fast`.
+lent=('classes.heavy.slots=0' 'classes.heavy.busy=0' 'classes.heavy.queued=2' 'classes.xl.busy=1')
+fast_reset
+var win status-valid-win-fast.json 10 "${lent[@]}"
+pick "${marked[@]}"
+fast "win's heavy slots lent to xl"
+[[ "$reason" == "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (heavy slots full, it takes the next free one)" ]] ||
+  fail "win's heavy slots lent to xl: reason '$reason'"
+pick "${marked[@]}" POOL_MODE=win
+fast "win's heavy slots lent to xl, pinned win"
+pick "${marked[@]}" POOL_CLASSES=heavy
+fast "win's heavy slots lent to xl, heavy only"
+var ubuntu status-valid-ubuntu-accepting.json 10
+pick "${marked[@]}"
+fast "win's heavy slots lent to xl, a repository only win serves"
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]'
+for run in "GITHUB_REF_NAME=main" "GITHUB_REF_NAME=main POOL_MODE=win" "GITHUB_REF_NAME=main ONLY_WIN=1"; do
+  if [[ "$run" == *ONLY_WIN* ]]; then var ubuntu status-valid-ubuntu-accepting.json 10; fi
+  var win status-valid-win-fast.json 10 "${lent[@]}" 'fast=DELETE'
+  # shellcheck disable=SC2086 # the words of run are VAR=VALUE arguments
+  pick $run
+  cp "$tmp/out" "$tmp/out.nofast"
+  var win status-valid-win-fast.json 10 "${lent[@]}"
+  # shellcheck disable=SC2086
+  pick $run
+  cmp -s "$tmp/out" "$tmp/out.nofast" || fail "lent, unmarked ($run): outputs differ from a status without fast"$'\n'"$(cat "$tmp/out.nofast")"$'\n'"$(cat "$tmp/out")"
+  cases=$((cases + 1))
+done
+[[ "$got" == github ]] || fail "lent, unmarked, only win serves: want github, got $got"
+# A host without a light slot still cannot take a run that asks for light.
+fast_reset
+var win status-valid-win-fast.json 10 'classes.light.slots=0' 'classes.light.busy=0'
+pick "${marked[@]}"
+plain "win with fast, no light slot" ubuntu
+no_mark_read "win with fast, no light slot"
+pick "${marked[@]}" POOL_CLASSES=heavy
+fast "win with fast, no light slot, heavy only"
 # A fast win cannot take the run: the ordinary choice; nothing at all is GitHub-hosted then.
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
 var win status-valid-win-fast.json 10 'state="paused"'
