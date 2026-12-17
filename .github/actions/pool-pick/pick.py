@@ -42,9 +42,21 @@ Rules, in order:
    variable POOL_FAST_LANE of the status repo is read (pool/docs/status.md
    "Fast lane"). A run whose repository and branch are the mark's goes to
    such a host, also when its heavy slots are full, and runs_on_heavy is
-   that status's `fast.label`; light keeps its label. A missing, unreadable,
-   malformed, not yet begun or ended mark, or a failed read, is no mark: the
-   pick of rules 6 and 7, unchanged.
+   that status's `fast.label`; light follows rule 9. A missing,
+   unreadable, malformed, not yet begun or ended mark, or a failed read, is
+   no mark: the pick of rules 6 and 7, unchanged.
+9. Light host: a run that uses heavy and light, with heavy on a pool host
+   and mode not a host id. The light jobs stay on heavy's host while it is
+   fresh, accepting and has a free light slot. Otherwise they go to another
+   host that is fresh, accepting, lists this repository and has light slots
+   (heavy slots are not needed), with a free light slot, the most free
+   first (a tie goes to `prefer`, then the hosts order); else to such a
+   host with a smaller light backlog than heavy's host, the smallest first
+   (any such host when mode pool waits on a stale or not accepting host,
+   rule 7); else they stay. fill, slowdown and max-backlog are not used.
+   `runner` stays heavy's host; the reason, and so the pick line, ends with
+   "; light on <host>: ..." when light moves, and nothing changes when it
+   stays.
 
 The token reaches curl on stdin only (`--header @-`); neither the token, the
 responses nor their headers are printed. It is removed from the environment
@@ -623,24 +635,54 @@ def decide(cfg, hosts):
                           f"waits on {best['host']}"), True
 
 
+# --- rule 9 ----------------------------------------------------------------
+
+def light_host(cfg, hosts, heavy):
+    """-> (host id, why) when the light jobs leave heavy's host, else (None, None)."""
+    if not {"heavy", "light"} <= set(cfg["classes"]) or cfg["mode"] in cfg["hosts"]:
+        return None, None
+    # mode pool may wait on a host that is stale or not accepting (rule 7): its
+    # light slots serve nobody, so any candidate beats it.
+    ready = heavy["fresh"] and heavy["state"] == "accepting"
+    if ready and heavy["free"]["light"] > 0:
+        return None, None
+    there = (f"{heavy['host']} none" if ready
+             else f"{heavy['host']} is {', '.join(host_problems(heavy, cfg))}")
+    others = [h for h in hosts if h["host"] != heavy["host"] and h["listed"] and h["slots"]["light"] > 0
+              and h["fresh"] and h["state"] == "accepting"]
+    roomy = [h for h in others if h["free"]["light"] > 0]
+    if roomy:
+        best = order(roomy, lambda h: -h["free"]["light"], cfg)[0]
+        return best["host"], f"light on {best['host']}: it has {best['free']['light']} free light slot(s), {there}"
+    # Every light slot is taken: the smallest backlog, a tie to heavy's host.
+    shorter = [h for h in others if not ready or h["free"]["light"] > heavy["free"]["light"]]
+    if not shorter:
+        return None, None
+    best = order(shorter, lambda h: -h["free"]["light"], cfg)[0]
+    there = f"{-heavy['free']['light'] + 1} on {heavy['host']}" if ready else there
+    return best["host"], (f"light on {best['host']}: light slots full, queued on {best['host']} "
+                           f"({-best['free']['light'] + 1} job(s) waiting, this run included; {there})")
+
+
 def pick(cfg):
-    """-> (runner, reason, warn, details, lane): lane is the fast lane's (label, note) or None."""
+    """-> (runner, reason, warn, details, lane, light): lane is the fast lane's (label, note)
+    or None; light is the light jobs' host id when rule 9 moves them off runner, else None."""
     why = untrusted_reason(cfg)
     if why:
-        return "github", why, True, [], None
+        return "github", why, True, [], None, None
     if cfg["mode"] == "github":
-        return "github", "mode github, no lookup", False, [], None
+        return "github", "mode github, no lookup", False, [], None, None
     group = cfg["group"]
     if not group:
-        return "github", "runner-group-id is empty: the runner group cannot be checked", True, [], None
+        return "github", "runner-group-id is empty: the runner group cannot be checked", True, [], None, None
     if not re.fullmatch(r"[1-9][0-9]{0,12}", group):
         return "github", (f"runner-group-id ({one_line(group, 40)}) is not a positive integer: "
-                          "the runner group cannot be checked"), True, [], None
+                          "the runner group cannot be checked"), True, [], None, None
     token = os.environ.get("POOL_PICK_TOKEN", "")
     if not token.strip():
-        return "github", "status unreadable: the token is empty (the secret is not set or not shared with this run)", True, [], None
+        return "github", "status unreadable: the token is empty (the secret is not set or not shared with this run)", True, [], None, None
     if re.search(r"[\r\n]", token):
-        return "github", "status unreadable: the token has a line break", True, [], None
+        return "github", "status unreadable: the token has a line break", True, [], None, None
     client = Client(token.strip())
     try:
         return read_and_decide(client, cfg)
@@ -655,21 +697,28 @@ def read_and_decide(client, cfg):
         try:
             hosts.append(read_host(client, cfg, name))
         except Unreadable as exc:
-            return "github", f"status unreadable: {exc}", True, hosts, None
+            return "github", f"status unreadable: {exc}", True, hosts, None, None
     try:
         prod = production_reason(client, cfg)
     except Unreadable as exc:
-        return "github", str(exc), True, hosts, None
+        return "github", str(exc), True, hosts, None, None
     if prod:
-        return "github", prod, True, hosts, None
+        return "github", prod, True, hosts, None, None
     runner, reason, warn = decide(cfg, hosts)
     best, label, note = fast_lane(client, cfg, hosts)
     if best is not None:
         free = best["free"]["heavy"]
         room = f"{free} free heavy slot(s)" if free > 0 else "heavy slots full, it takes the next free one"
-        return best["host"], (f"fast lane: {run_branch()} is marked, {best['host']} takes its heavy jobs on "
-                              f"{label} ({room})"), False, hosts, (label, note)
-    return runner, reason, warn, hosts, (None if note is None else (None, note))
+        runner, warn, lane = best["host"], False, (label, note)
+        reason = f"fast lane: {run_branch()} is marked, {best['host']} takes its heavy jobs on {label} ({room})"
+    else:
+        lane = None if note is None else (None, note)
+    light = None
+    if runner != "github":
+        light, why = light_host(cfg, hosts, next(h for h in hosts if h["host"] == runner))
+        if light is not None:
+            reason = f"{reason}; {why}"
+    return runner, reason, warn, hosts, lane, light
 
 
 # --- output ----------------------------------------------------------------
@@ -705,12 +754,12 @@ def main():
     except InputError as exc:
         print(f"::error title=pool-pick::{escape_data(one_line(exc))}")
         return 1
-    runner, reason, warn, hosts, lane = pick(cfg)
+    runner, reason, warn, hosts, lane, light_on = pick(cfg)
     reason = one_line(reason, 900)
     if runner == "github":
         heavy, light = cfg["github"]["heavy"], cfg["github"]["light"]
     else:
-        heavy, light = json.dumps(f"pool-{runner}-heavy"), json.dumps(f"pool-{runner}-light")
+        heavy, light = json.dumps(f"pool-{runner}-heavy"), json.dumps(f"pool-{light_on or runner}-light")
         if lane and lane[0]:
             heavy = json.dumps(lane[0])
     line = f"pool-pick: {cfg['mode']} picks {runner}: {reason}"
