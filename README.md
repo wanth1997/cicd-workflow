@@ -114,6 +114,28 @@ For valid inputs it applies these rules in order.
    host that lists the repository and has a configured slot for each requested
    class, considering `prefer` first and then the remaining hosts in order.
    If none qualify, it selects GitHub-hosted.
+8. Fast lane. The status repository's variable `POOL_FAST_LANE` may mark one
+   branch of one repository (`{"v": 1, "repo", "branch", "since", "until",
+   "said"}`, `repo` a repository of the status repository's owner). The
+   action reads it with the same token only when a host it could pick under
+   rules 6 and 7 is fresh, accepting, serves the run, and has a valid `fast`
+   field in its status. A run of the marked repository and branch (the head
+   branch of a pull request, otherwise `github.ref_name`; read from the
+   step's `GITHUB_HEAD_REF` and `GITHUB_REF_NAME`, never through an
+   expression) goes to such a
+   host even when its heavy slots are full (the pool runs it next), also
+   when `classes.heavy.slots` is 0 because an `xl` job borrows them, ahead
+   of `max-backlog`, `slowdown` and `fill`. Its `runs_on_heavy` is that
+   status's `fast.label` (`pool-<host>-heavy-fast`); `runs_on_light` stays
+   `pool-<host>-light`. Anything else keeps the pick of rules 6 and 7: a
+   host without `fast` (before the pool supports it, or after a rollback), a
+   missing, malformed, not yet begun or ended mark, a read that fails.
+   A mark is malformed when `until` is not after `since`, is more than 24
+   hours after it, or a field does not match the copied schema. A `since`
+   up to 5 minutes ahead of the API response's `Date` already counts.
+   Unknown fields are ignored. The reason starts with `fast lane:`, and a
+   `pool-pick fast lane:` line says why the mark was or was not used. The
+   words of `said` are never printed.
 
 The pick is only made when the pick job starts: "Re-run failed jobs" keeps
 it, "Re-run all jobs" picks again.
@@ -138,7 +160,7 @@ it, "Re-run all jobs" picks again.
 | output | meaning |
 |---|---|
 | `runner` | `win`, `ubuntu`, ... or `github` |
-| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, or the GitHub-hosted value |
+| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, the fast lane's `"pool-<host>-heavy-fast"` for heavy (rule 8), or the GitHub-hosted value |
 | `reason` | one line: why |
 
 #### Overflow with `slowdown`
@@ -247,9 +269,15 @@ derive from the status format's own examples in the private pool
 repository at commit `7a09a332f27924b3f1000329a8580c571d56f1b7` (`tests/fixtures/pool/status-*.json`), with
 the repository names and the host name replaced by fake values
 (`example-app`, `pool-canary`, `example-host`). The local fixtures also use
-the `v0.13.0` host IDs `win` and `ubuntu`. Copy them again from the
-source at each release that follows a format change, and record the new SHA
-here.
+the `v0.13.0` host IDs `win` and `ubuntu`. The fast lane's files
+`fast-lane-v1.schema.json` (`pool/config/`), `fast-lane-*.json`,
+`status-valid-win-fast.json` and `status-invalid-fast-label.json`
+(`tests/fixtures/pool/`) are copies from commit
+`9f15443362113ee5b4414d46bc4a7777dc26ce39`, with the same replacement of
+names. The schema's `$id` was also replaced. The test checks that
+`pick.py` reads every mark fixture as the format's reader does, and that
+its patterns match the schema copy. Copy the files again from the source
+at each release that follows a format change, and record the new SHA here.
 
 ## Non-Goals
 

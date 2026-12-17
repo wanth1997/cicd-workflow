@@ -36,6 +36,15 @@ Rules, in order:
    picked (the jobs wait) as long as its status is readable, it lists this
    repository and it has the slots; pool picks among the accepting hosts
    first, else `prefer`.
+8. Fast lane: only when a host that rule 6 or 7 may read is fresh and
+   accepting, lists this repository, has a slot of every class but heavy
+   (0 heavy slots: an xl job borrows them), and has a valid `fast`, the
+   variable POOL_FAST_LANE of the status repo is read (pool/docs/status.md
+   "Fast lane"). A run whose repository and branch are the mark's goes to
+   such a host, also when its heavy slots are full, and runs_on_heavy is
+   that status's `fast.label`; light keeps its label. A missing, unreadable,
+   malformed, not yet begun or ended mark, or a failed read, is no mark: the
+   pick of rules 6 and 7, unchanged.
 
 The token reaches curl on stdin only (`--header @-`); neither the token, the
 responses nor their headers are printed. It is removed from the environment
@@ -65,6 +74,20 @@ FILLS = ("spread", "prefer")
 SLOWDOWN_MIN, SLOWDOWN_MAX = decimal.Decimal(1), decimal.Decimal(10)
 FACTOR_RE = re.compile(r"^[0-9]{1,2}(?:\.[0-9]{1,2})?$")
 TRUSTED_VISIBILITY = ("private", "internal")
+# The fast lane's mark (fast-lane-v1.schema.json, copied in fixtures/) and the
+# status field `fast` (status-v1). Patterns are matched whole, as JSON Schema's.
+FAST_VARIABLE = "POOL_FAST_LANE"
+FAST_MAX_SECONDS = 86400        # until at most 24 hours after since
+FAST_SKEW_SECONDS = 300         # a since this far ahead of the pick's clock still counts
+MARK_FIELDS = {
+    "repo": re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,25}[A-Za-z0-9])?"),
+    "branch": re.compile(r"[A-Za-z0-9._/-]{1,200}"),
+    "since": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"),
+    "until": re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"),
+    "said": re.compile(r"[^\n\r]+"),
+}
+MARK_SAID_MAX = 200
+FAST_LABEL_RE = re.compile(r"pool-[a-z0-9]+-heavy-fast")
 PER_PAGE = 100
 MAX_PAGES = 5
 
@@ -336,7 +359,110 @@ def read_host(client, cfg, host):
         "slots": {c: doc["classes"][c]["slots"] for c in CLASSES},
         "free": free,
         "note": one_line(doc.get("reason", ""), 200),
+        "fast": fast_label(doc, host),
     }
+
+
+def fast_label(doc, host):
+    """The label of status-v1's optional `fast` when it is valid and names this host's
+    heavy fast label, else None: a host without it, or with one pick cannot use,
+    never gets the fast label, and the rest of its status is read as before."""
+    fast = doc.get("fast")
+    if not isinstance(fast, dict):
+        return None
+    label = fast.get("label")
+    if not (isinstance(label, str) and FAST_LABEL_RE.fullmatch(label) and label == f"pool-{host}-heavy-fast"):
+        return None
+    if not isinstance(fast.get("marked"), bool) or not all(
+            is_int(fast.get(k)) and fast[k] >= 0 for k in ("busy", "queued")):
+        return None
+    return label
+
+
+# --- rule 8: the fast lane's mark --------------------------------------------
+
+def mark_time(text):
+    return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+
+
+def read_mark(text, now):
+    """(mark, why) of POOL_FAST_LANE's value at now, as poolcfg.read_mark reads it.
+
+    mark is the document when it is in force, else None and why says why
+    (never with the words of `said`): unreadable (not JSON, v not 1, a
+    required field missing or not matching the schema, until not after since
+    or more than 24 hours after it), not begun (since more than 5 minutes
+    ahead of now) or ended (now at or past until). Unknown fields are ignored."""
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        return None, "unreadable: not JSON"
+    if not isinstance(doc, dict):
+        return None, "unreadable: not a JSON object"
+    v = doc.get("v")   # the schema's const 1: any JSON number equal to 1, never true
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != 1:
+        return None, "unreadable: v is not 1"
+    for name, pattern in MARK_FIELDS.items():
+        value = doc.get(name)
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            return None, f"unreadable: {name} is missing or malformed"
+    if len(doc["said"]) > MARK_SAID_MAX:
+        return None, f"unreadable: said is longer than {MARK_SAID_MAX} characters"
+    try:
+        since, until = mark_time(doc["since"]), mark_time(doc["until"])
+    except ValueError:
+        return None, "unreadable: since or until is no time"
+    if until <= since:
+        return None, "unreadable: until is not after since"
+    if (until - since).total_seconds() > FAST_MAX_SECONDS:
+        return None, f"unreadable: until is more than {FAST_MAX_SECONDS // 3600} hours after since"
+    if (since - now).total_seconds() > FAST_SKEW_SECONDS:
+        return None, f"not begun: since {doc['since']}"
+    if now >= until:
+        return None, f"ended: until {doc['until']}"
+    return doc, None
+
+
+def fetch_mark(client, cfg):
+    """(mark, why) from the status repo's POOL_FAST_LANE. Never raises: a failed read is no mark."""
+    try:
+        var, date = client.get(f"/repos/{cfg['status_repo']}/actions/variables/{FAST_VARIABLE}")
+    except Unreadable as exc:
+        if "(HTTP 404)" in str(exc):
+            return None, "no mark"
+        return None, f"not read: {exc}"
+    if not isinstance(var, dict) or not isinstance(var.get("value"), str):
+        return None, "not read: the variable has no value"
+    return read_mark(var["value"], date or datetime.datetime.now(datetime.timezone.utc))
+
+
+def run_branch():
+    """The run's branch as pool-agent sees head_branch: the head branch of a pull request, else ref_name."""
+    if env("GITHUB_EVENT_NAME").startswith("pull_request"):
+        return env("GITHUB_HEAD_REF")
+    return env("GITHUB_REF_NAME")
+
+
+def fast_lane(client, cfg, hosts):
+    """-> (host, label, note) when the fast lane takes the run, else (None, None, note);
+    note is None when no host serves the fast label (the mark is then not read).
+
+    Not eligible(): heavy slots 0 is an xl job borrowing them all (status-v1
+    "Admission"), and a valid `fast` already says the host serves heavy jobs."""
+    served = [h for h in hosts if h["fast"] and "heavy" in cfg["classes"] and h["listed"]
+              and all(h["slots"][c] > 0 for c in cfg["classes"] if c != "heavy")
+              and h["fresh"] and h["state"] == "accepting"]
+    if not served:
+        return None, None, None
+    mark, why = fetch_mark(client, cfg)
+    if mark is None:
+        return None, None, why
+    owner, _, name = cfg["repository"].partition("/")
+    if owner.lower() != cfg["status_repo"].split("/", 1)[0].lower() or name != mark["repo"] \
+            or run_branch() != mark["branch"]:
+        return None, None, "the mark in force is for another repository or branch"
+    best = order(served, lambda h: -h["free"]["heavy"], cfg)[0]
+    return best, best["fast"], f"marked until {mark['until']}"
 
 
 # --- rule 4: production labels ---------------------------------------------
@@ -498,23 +624,23 @@ def decide(cfg, hosts):
 
 
 def pick(cfg):
-    """-> (runner, reason, warn, details)."""
+    """-> (runner, reason, warn, details, lane): lane is the fast lane's (label, note) or None."""
     why = untrusted_reason(cfg)
     if why:
-        return "github", why, True, []
+        return "github", why, True, [], None
     if cfg["mode"] == "github":
-        return "github", "mode github, no lookup", False, []
+        return "github", "mode github, no lookup", False, [], None
     group = cfg["group"]
     if not group:
-        return "github", "runner-group-id is empty: the runner group cannot be checked", True, []
+        return "github", "runner-group-id is empty: the runner group cannot be checked", True, [], None
     if not re.fullmatch(r"[1-9][0-9]{0,12}", group):
         return "github", (f"runner-group-id ({one_line(group, 40)}) is not a positive integer: "
-                          "the runner group cannot be checked"), True, []
+                          "the runner group cannot be checked"), True, [], None
     token = os.environ.get("POOL_PICK_TOKEN", "")
     if not token.strip():
-        return "github", "status unreadable: the token is empty (the secret is not set or not shared with this run)", True, []
+        return "github", "status unreadable: the token is empty (the secret is not set or not shared with this run)", True, [], None
     if re.search(r"[\r\n]", token):
-        return "github", "status unreadable: the token has a line break", True, []
+        return "github", "status unreadable: the token has a line break", True, [], None
     client = Client(token.strip())
     try:
         return read_and_decide(client, cfg)
@@ -529,15 +655,21 @@ def read_and_decide(client, cfg):
         try:
             hosts.append(read_host(client, cfg, name))
         except Unreadable as exc:
-            return "github", f"status unreadable: {exc}", True, hosts
+            return "github", f"status unreadable: {exc}", True, hosts, None
     try:
         prod = production_reason(client, cfg)
     except Unreadable as exc:
-        return "github", str(exc), True, hosts
+        return "github", str(exc), True, hosts, None
     if prod:
-        return "github", prod, True, hosts
+        return "github", prod, True, hosts, None
     runner, reason, warn = decide(cfg, hosts)
-    return runner, reason, warn, hosts
+    best, label, note = fast_lane(client, cfg, hosts)
+    if best is not None:
+        free = best["free"]["heavy"]
+        room = f"{free} free heavy slot(s)" if free > 0 else "heavy slots full, it takes the next free one"
+        return best["host"], (f"fast lane: {run_branch()} is marked, {best['host']} takes its heavy jobs on "
+                              f"{label} ({room})"), False, hosts, (label, note)
+    return runner, reason, warn, hosts, (None if note is None else (None, note))
 
 
 # --- output ----------------------------------------------------------------
@@ -556,8 +688,15 @@ def append(name, text):
 def detail_line(h):
     classes = " ".join(f"{c}={h['slots'][c]} slots/{h['free'][c]} free" for c in CLASSES)
     note = f" reason={h['note']}" if h["note"] else ""
+    fast = f" fast={h['fast']}" if h["fast"] else ""
     return (f"pool-pick detail: {h['host']} state={h['state']} age={h['age']}s "
-            f"listed={'yes' if h['listed'] else 'no'} {classes}{note}")
+            f"listed={'yes' if h['listed'] else 'no'} {classes}{fast}{note}")
+
+
+def lane_line(lane):
+    label, note = lane
+    rule = f"runs_on_heavy is {label}" if label else "the ordinary label"
+    return f"pool-pick fast lane: {one_line(note, 200)}: {rule}"
 
 
 def main():
@@ -566,19 +705,22 @@ def main():
     except InputError as exc:
         print(f"::error title=pool-pick::{escape_data(one_line(exc))}")
         return 1
-    runner, reason, warn, hosts = pick(cfg)
+    runner, reason, warn, hosts, lane = pick(cfg)
     reason = one_line(reason, 900)
     if runner == "github":
         heavy, light = cfg["github"]["heavy"], cfg["github"]["light"]
     else:
         heavy, light = json.dumps(f"pool-{runner}-heavy"), json.dumps(f"pool-{runner}-light")
+        if lane and lane[0]:
+            heavy = json.dumps(lane[0])
     line = f"pool-pick: {cfg['mode']} picks {runner}: {reason}"
-    for h in hosts:
-        print(detail_line(h))
+    details = [detail_line(h) for h in hosts] + ([lane_line(lane)] if lane else [])
+    for text in details:
+        print(text)
     print(f"::{'warning' if warn else 'notice'} title=pool-pick::{escape_data(line)}")
     append("GITHUB_OUTPUT", f"runner={runner}\nruns_on_heavy={heavy}\nruns_on_light={light}\n"
                             f"reason={reason}\n")
-    summary = [line] + [detail_line(h) for h in hosts]
+    summary = [line] + details
     append("GITHUB_STEP_SUMMARY", "".join(f"    {s}\n" for s in summary) + "\n")
     print(f"runner={runner}\nruns_on_heavy={heavy}\nruns_on_light={light}")
     return 0
