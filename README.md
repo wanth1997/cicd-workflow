@@ -126,8 +126,8 @@ For valid inputs it applies these rules in order.
    host even when its heavy slots are full (the pool runs it next), also
    when `classes.heavy.slots` is 0 because an `xl` job borrows them, ahead
    of `max-backlog`, `slowdown` and `fill`. Its `runs_on_heavy` is that
-   status's `fast.label` (`pool-<host>-heavy-fast`); `runs_on_light` stays
-   `pool-<host>-light`. Anything else keeps the pick of rules 6 and 7: a
+   status's `fast.label` (`pool-<host>-heavy-fast`); `runs_on_light` follows
+   rule 9. Anything else keeps the pick of rules 6 and 7: a
    host without `fast` (before the pool supports it, or after a rollback), a
    missing, malformed, not yet begun or ended mark, a read that fails.
    A mark is malformed when `until` is not after `since`, is more than 24
@@ -136,6 +136,23 @@ For valid inputs it applies these rules in order.
    Unknown fields are ignored. The reason starts with `fast lane:`, and a
    `pool-pick fast lane:` line says why the mark was or was not used. The
    words of `said` are never printed.
+9. Light host. When the run uses both classes, its heavy jobs are on a pool
+   host (rules 6 to 8, the fast lane included) and `mode` is not a host id,
+   the light jobs stay on that host while it is fresh, accepting and has a
+   free light slot. Otherwise they go to another host that is fresh,
+   accepting, lists this repository and has light slots (it needs no heavy
+   slot) and has a free light slot, the most free first (a tie goes to
+   `prefer`, then to the order of `hosts`). When every light slot is taken
+   they go to such a host with fewer waiting light jobs than the heavy jobs'
+   host, the fewest first, and a tie keeps them with heavy. When `pool` waits on a host that
+   is stale or not accepting (rule 7), its light slots serve nobody: light
+   goes to such a host whenever there is one, the most free first. `fill`,
+   `slowdown` and `max-backlog` do not apply to light. When the light jobs
+   move, the reason ends with `; light on <host>: ...`, for example
+   `win has 1 free heavy slot(s) (fill prefer); light on ubuntu: it has 2 free light slot(s), win none`.
+   When they stay, every output and line is what it was before this rule.
+   Heavy on GitHub-hosted keeps light there; a run with one class is picked
+   by rule 6 alone.
 
 The pick is only made when the pick job starts: "Re-run failed jobs" keeps
 it, "Re-run all jobs" picks again.
@@ -159,8 +176,8 @@ it, "Re-run all jobs" picks again.
 
 | output | meaning |
 |---|---|
-| `runner` | `win`, `ubuntu`, ... or `github` |
-| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, the fast lane's `"pool-<host>-heavy-fast"` for heavy (rule 8), or the GitHub-hosted value |
+| `runner` | `win`, `ubuntu`, ... or `github`: the heavy jobs' host when the run uses heavy, else the light jobs' host |
+| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, the fast lane's `"pool-<host>-heavy-fast"` for heavy (rule 8), or the GitHub-hosted value; `runs_on_light` may name another host than `runner` (rule 9) |
 | `reason` | one line: why |
 
 #### Overflow with `slowdown`
@@ -199,9 +216,10 @@ jobs:
 With 2 heavy slots on each host and `ubuntu` idle, `ubuntu`'s finish is
 `ceil(9 / 2) × 2.2 = 11.0`. The run stays on `win` while `win`'s finish is
 smaller: idle (5.0), 2 busy (6.0), 2 busy and 9 queued (10.0). With 2 busy
-and 16 queued (14.0) it goes to `ubuntu`. The whole run goes to the one
-host picked; give its jobs a timeout that fits the slower host, as above,
-by reading the `runner` output. `hosts` must still list both hosts.
+and 16 queued (14.0) it goes to `ubuntu`. The heavy jobs go to the one
+host picked; give them a timeout that fits the slower host, as above, by
+reading the `runner` output. Light jobs can run on another host (rule 9),
+so `runner` does not say where they run. `hosts` must still list both hosts.
 
 The step writes the pick line `pool-pick: <mode> picks <runner>: <reason>`
 whole into a notice (a warning for a fallback or a host that is not ready)
