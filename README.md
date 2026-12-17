@@ -138,15 +138,17 @@ For valid inputs it applies these rules in order.
    words of `said` are never printed.
 9. Light host. When the run uses both classes, its heavy jobs are on a pool
    host (rules 6 to 8, the fast lane included) and `mode` is not a host id,
-   the light jobs stay on that host while it has a free light slot.
-   Otherwise they go to another host that is fresh, accepting, lists this
-   repository and has light slots (it needs no heavy slot) and has a free
-   light slot, the most free first (a tie goes to `prefer`, then to the
-   order of `hosts`). When every light slot is taken they go to such a host
-   with fewer waiting light jobs than the heavy jobs' host, the fewest
-   first, and a tie keeps them with heavy. `fill`, `slowdown` and
-   `max-backlog` do not apply to light. When the light jobs move, the reason
-   ends with `; light on <host>: ...`, for example
+   the light jobs stay on that host while it is fresh, accepting and has a
+   free light slot. Otherwise they go to another host that is fresh,
+   accepting, lists this repository and has light slots (it needs no heavy
+   slot) and has a free light slot, the most free first (a tie goes to
+   `prefer`, then to the order of `hosts`). When every light slot is taken
+   they go to such a host with fewer waiting light jobs than the heavy jobs'
+   host, the fewest first, and a tie keeps them with heavy. When `pool` waits on a host that
+   is stale or not accepting (rule 7), its light slots serve nobody: light
+   goes to such a host whenever there is one, the most free first. `fill`,
+   `slowdown` and `max-backlog` do not apply to light. When the light jobs
+   move, the reason ends with `; light on <host>: ...`, for example
    `win has 1 free heavy slot(s) (fill prefer); light on ubuntu: it has 2 free light slot(s), win none`.
    When they stay, every output and line is what it was before this rule.
    Heavy on GitHub-hosted keeps light there; a run with one class is picked

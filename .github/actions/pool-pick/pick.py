@@ -46,15 +46,17 @@ Rules, in order:
    unreadable, malformed, not yet begun or ended mark, or a failed read, is
    no mark: the pick of rules 6 and 7, unchanged.
 9. Light host: a run that uses heavy and light, with heavy on a pool host
-   and mode not a host id. The light jobs stay on heavy's host while it has
-   a free light slot. Otherwise they go to another host that is fresh,
-   accepting, lists this repository and has light slots (heavy slots are not
-   needed), with a free light slot, the most free first (a tie goes to
-   `prefer`, then the hosts order); else to such a host with a smaller
-   light backlog than heavy's host, the smallest first; else they stay. fill, slowdown and max-backlog
-   are not used. `runner` stays heavy's host; the reason, and so the pick
-   line, ends with "; light on <host>: ..." when light moves, and nothing
-   changes when it stays.
+   and mode not a host id. The light jobs stay on heavy's host while it is
+   fresh, accepting and has a free light slot. Otherwise they go to another
+   host that is fresh, accepting, lists this repository and has light slots
+   (heavy slots are not needed), with a free light slot, the most free
+   first (a tie goes to `prefer`, then the hosts order); else to such a
+   host with a smaller light backlog than heavy's host, the smallest first
+   (any such host when mode pool waits on a stale or not accepting host,
+   rule 7); else they stay. fill, slowdown and max-backlog are not used.
+   `runner` stays heavy's host; the reason, and so the pick line, ends with
+   "; light on <host>: ..." when light moves, and nothing changes when it
+   stays.
 
 The token reaches curl on stdin only (`--header @-`); neither the token, the
 responses nor their headers are printed. It is removed from the environment
@@ -639,23 +641,27 @@ def light_host(cfg, hosts, heavy):
     """-> (host id, why) when the light jobs leave heavy's host, else (None, None)."""
     if not {"heavy", "light"} <= set(cfg["classes"]) or cfg["mode"] in cfg["hosts"]:
         return None, None
-    if heavy["free"]["light"] > 0:
+    # mode pool may wait on a host that is stale or not accepting (rule 7): its
+    # light slots serve nobody, so any candidate beats it.
+    ready = heavy["fresh"] and heavy["state"] == "accepting"
+    if ready and heavy["free"]["light"] > 0:
         return None, None
+    there = (f"{heavy['host']} none" if ready
+             else f"{heavy['host']} is {', '.join(host_problems(heavy, cfg))}")
     others = [h for h in hosts if h["host"] != heavy["host"] and h["listed"] and h["slots"]["light"] > 0
               and h["fresh"] and h["state"] == "accepting"]
     roomy = [h for h in others if h["free"]["light"] > 0]
     if roomy:
         best = order(roomy, lambda h: -h["free"]["light"], cfg)[0]
-        return best["host"], (f"light on {best['host']}: it has {best['free']['light']} free light slot(s), "
-                               f"{heavy['host']} none")
+        return best["host"], f"light on {best['host']}: it has {best['free']['light']} free light slot(s), {there}"
     # Every light slot is taken: the smallest backlog, a tie to heavy's host.
-    shorter = [h for h in others if h["free"]["light"] > heavy["free"]["light"]]
+    shorter = [h for h in others if not ready or h["free"]["light"] > heavy["free"]["light"]]
     if not shorter:
         return None, None
     best = order(shorter, lambda h: -h["free"]["light"], cfg)[0]
+    there = f"{-heavy['free']['light'] + 1} on {heavy['host']}" if ready else there
     return best["host"], (f"light on {best['host']}: light slots full, queued on {best['host']} "
-                           f"({-best['free']['light'] + 1} job(s) waiting, this run included; "
-                           f"{-heavy['free']['light'] + 1} on {heavy['host']})")
+                           f"({-best['free']['light'] + 1} job(s) waiting, this run included; {there})")
 
 
 def pick(cfg):

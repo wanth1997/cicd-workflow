@@ -73,7 +73,7 @@ outputs:
     description: "JSON for runs-on of heavy jobs (use with fromJSON); pool-<host>-heavy-fast for the fast lane's marked branch."
     value: ${{ steps.pick.outputs.runs_on_heavy }}
   runs_on_light:
-    description: "JSON for runs-on of light jobs (use with fromJSON); with heavy,light it can name another host than runner when that host has a free light slot (README rule 9)."
+    description: "JSON for runs-on of light jobs (use with fromJSON); with heavy,light it can name another host than runner when that host has a free light slot or a smaller light backlog (README rule 9)."
     value: ${{ steps.pick.outputs.runs_on_light }}
   reason:
     description: "One line: why this pick."

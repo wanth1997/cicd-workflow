@@ -1395,6 +1395,47 @@ wantr "light full, tie: reason" win "win has 1 free heavy slot(s) (fill prefer)"
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=9'
 pick "${w26[@]}"
 plain "light full: ubuntu's backlog is longer" win
+# Two other hosts with a shorter light backlog than win: the shortest, a tie to
+# prefer, then the hosts order.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=3'
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=1'
+pick "${w26[@]}" POOL_HOSTS=win,ubuntu,ubuntu2
+apart "light full: ubuntu2 2 waiting, ubuntu 4, win 6" win ubuntu2
+wantr "light full, two shorter: reason" win \
+  "win has 1 free heavy slot(s) (fill prefer); light on ubuntu2: light slots full, queued on ubuntu2 (2 job(s) waiting, this run included; 6 on win)"
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=1'
+pick "${w26[@]}" POOL_HOSTS=win,ubuntu2,ubuntu
+apart "light full: a backlog tie of two shorter hosts, prefer win is heavy's: the hosts order" win ubuntu2
+pick POOL_HOSTS=win,ubuntu2,ubuntu POOL_SLOWDOWN=ubuntu=2.2,ubuntu2=2.2
+apart "light full: a backlog tie of two shorter hosts goes to prefer ubuntu" win ubuntu
+rm -f "$tmp/var-ubuntu2.body"
+# max-backlog is for heavy: light still goes to the shorter light backlog.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=1'
+for limit in 0 1; do
+  pick "${w26[@]}" POOL_MAX_BACKLOG=$limit
+  apart "light full, max-backlog $limit: light still queues on ubuntu" win ubuntu
+done
+# mode pool waits on a host that is not accepting (rule 7): a light slot there
+# serves nobody, so light goes to an accepting host, even one without heavy slots.
+reset
+var win status-valid-win-paused.json 10 'classes.light.busy=0'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.slots=0' 'classes.heavy.busy=0'
+pick POOL_MODE=pool
+apart "mode pool waits on paused win, ubuntu accepting with light only" win ubuntu
+wantr "mode pool, paused win: reason" win \
+  "no pool host is accepting (win: paused; ubuntu: no heavy slot): waits on win; light on ubuntu: it has 1 free light slot(s), win is paused"
+var win status-valid-win-accepting.json 500 'classes.light.busy=0'
+pick POOL_MODE=pool
+apart "mode pool waits on stale win, ubuntu accepting with light only" win ubuntu
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.slots=0' 'classes.heavy.busy=0' \
+  'classes.light.busy=2' 'classes.light.queued=4'
+pick POOL_MODE=pool
+apart "mode pool, stale win, ubuntu's light slots full: still ubuntu" win ubuntu
+wantr "mode pool, stale win, ubuntu full: reason" win \
+  "no pool host is accepting (win: offline (status 500s old); ubuntu: no heavy slot): waits on win; light on ubuntu: light slots full, queued on ubuntu (5 job(s) waiting, this run included; win is offline (status 500s old))"
+var ubuntu status-valid-ubuntu-accepting.json 500 'repos=["example-app"]' 'classes.heavy.slots=0' 'classes.heavy.busy=0'
+pick POOL_MODE=pool
+plain "mode pool, both stale: light waits with heavy" win
 # The fast lane: heavy on the fast label, light by this rule.
 fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
 fast_reset
