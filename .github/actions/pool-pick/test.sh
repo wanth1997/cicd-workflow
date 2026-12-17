@@ -1312,4 +1312,129 @@ want "marked, ubuntu unreadable" github
 no_mark_read "marked, ubuntu unreadable"
 fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
 
-echo "pool-pick: $cases cases passed (rules 1-8, fixtures, token handling, outputs)"
+### Rule 9: the light host. Heavy is picked as before; light stays on its host
+# while that has a free light slot, else goes where one is free, else to a
+# smaller light backlog.
+# apart CASE HEAVY LIGHT: runner and runs_on_heavy are HEAVY's, runs_on_light LIGHT's.
+apart() {
+  want "$1" "$2"
+  [[ "$heavy" == "\"pool-$2-heavy\"" && "$light" == "\"pool-$3-light\"" ]] || fail "$1: runs_on $(cat "$tmp/out")"
+}
+# The 02:26 numbers (2026-12-18, fill prefer win): win heavy 5 slots/1 free,
+# light 1 slot/-5 free; ubuntu heavy 2 slots/2 free, light 2 slots/2 free.
+at0226() {
+  reset
+  var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=4' \
+    'classes.light.busy=1' 'classes.light.queued=5' "$@"
+  var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=0'
+}
+w26=(POOL_FILL=prefer POOL_PREFER=win)
+at0226
+pick "${w26[@]}"
+apart "02:26: heavy on win, light on ubuntu" win ubuntu
+wantr "02:26 reason" win "win has 1 free heavy slot(s) (fill prefer); light on ubuntu: it has 2 free light slot(s), win none"
+says "02:26" notice "pool-pick: auto picks win: win has 1 free heavy slot(s) (fill prefer); light on ubuntu: it has 2 free light slot(s), win none"
+grep -qxF "    pool-pick: auto picks win: $reason" "$tmp/summary" || fail "02:26: not in the summary: $(cat "$tmp/summary")"
+grep -q '^pool-pick detail: win .* heavy=5 slots/1 free light=1 slots/-5 free$' <<<"$out" || fail "02:26: win detail"$'\n'"$out"
+grep -q '^pool-pick detail: ubuntu .* heavy=2 slots/2 free light=2 slots/2 free$' <<<"$out" || fail "02:26: ubuntu detail"$'\n'"$out"
+[[ "$(grep -c '' "$tmp/out")" == 4 ]] || fail "02:26: GITHUB_OUTPUT is not four lines: $(cat "$tmp/out")"
+python3 -I - "$(grep '^::notice title=pool-pick::' <<<"$out" | sed 's/^::notice title=pool-pick:://')" <<'PY' || fail "the light annotation does not match pool_report's PICK_RE"
+import re, sys
+m = re.search(r"pool-pick: (?P<mode>[A-Za-z0-9_-]+) picks (?P<runner>[a-z0-9]+): (?P<reason>.*)", sys.argv[1])
+assert m and m["runner"] == "win", sys.argv[1]
+PY
+pick "${w26[@]}" POOL_MODE=pool
+apart "02:26, mode pool" win ubuntu
+# win has a free light slot: both stay, and the reason has no light part.
+at0226 'classes.light.busy=0' 'classes.light.queued=0'
+pick "${w26[@]}"
+plain "heavy's host has a free light slot" win
+wantr "heavy's host has a free light slot: reason" win "win has 1 free heavy slot(s) (fill prefer)"
+# Most free first; a tie goes to prefer, then to the hosts order.
+at0226
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]'
+pick "${w26[@]}" POOL_HOSTS=win,ubuntu2,ubuntu
+apart "ubuntu 2 free light, ubuntu2 1" win ubuntu
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]' 'classes.light.busy=0'
+pick "${w26[@]}" POOL_HOSTS=win,ubuntu2,ubuntu
+apart "a light tie, prefer win is heavy's: the hosts order" win ubuntu2
+pick POOL_HOSTS=win,ubuntu2,ubuntu POOL_SLOWDOWN=ubuntu=2.2,ubuntu2=2.2
+apart "a light tie goes to prefer ubuntu" win ubuntu
+rm -f "$tmp/var-ubuntu2.body"
+# Only a fresh, accepting host that lists the repository and has light slots takes light.
+for patch in 'state="held"' 'state="paused"' 'state="draining"' 'classes.light.slots=0'; do
+  at0226
+  var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=0' "$patch"
+  pick "${w26[@]}"
+  plain "ubuntu $patch" win
+  wantr "ubuntu $patch: reason" win "win has 1 free heavy slot(s) (fill prefer)"
+done
+at0226
+var ubuntu status-valid-ubuntu-accepting.json 121 'repos=["example-app"]' 'classes.light.busy=0'
+pick "${w26[@]}"
+plain "ubuntu offline" win
+var ubuntu status-valid-ubuntu-accepting.json 10 'classes.light.busy=0'
+pick "${w26[@]}"
+plain "ubuntu does not list the repository" win
+# Heavy slots are not needed: an xl job borrowing them all leaves light free.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=0' \
+  'classes.heavy.slots=0' 'classes.heavy.busy=0'
+pick
+apart "ubuntu's heavy slots lent to xl" win ubuntu
+# Every light slot taken: the smallest backlog, a tie to heavy's host.
+at0226
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=1'
+pick "${w26[@]}"
+apart "light full: ubuntu 2 waiting, win 6" win ubuntu
+wantr "light full: reason" win \
+  "win has 1 free heavy slot(s) (fill prefer); light on ubuntu: light slots full, queued on ubuntu (2 job(s) waiting, this run included; 6 on win)"
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=5'
+pick "${w26[@]}"
+plain "light full: a backlog tie stays on heavy's host" win
+wantr "light full, tie: reason" win "win has 1 free heavy slot(s) (fill prefer)"
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=9'
+pick "${w26[@]}"
+plain "light full: ubuntu's backlog is longer" win
+# The fast lane: heavy on the fast label, light by this rule.
+fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
+fast_reset
+var win status-valid-win-fast.json 10 'classes.light.busy=1' 'classes.light.queued=1'
+pick "${marked[@]}"
+want "fast lane, win light full" win
+[[ "$heavy" == '"pool-win-heavy-fast"' && "$light" == '"pool-ubuntu-light"' ]] || fail "fast lane, win light full: $(cat "$tmp/out")"
+[[ "$reason" == "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (heavy slots full, it takes the next free one); light on ubuntu: it has 1 free light slot(s), win none" ]] ||
+  fail "fast lane, win light full: reason '$reason'"
+grep -qxF 'pool-pick fast lane: marked until 2026-12-19T10:00:00Z: runs_on_heavy is pool-win-heavy-fast' <<<"$out" ||
+  fail "fast lane, win light full: no fast lane line"$'\n'"$out"
+pick "${marked[@]}" POOL_MODE=win
+fast "fast lane, win light full, pinned win: light stays"
+fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
+# Unchanged: a host id, GitHub-hosted heavy, untrusted, production, unreadable, one class.
+at0226
+pick "${w26[@]}" POOL_MODE=win
+plain "02:26, pinned win" win
+wantr "02:26, pinned win: reason" win "pinned to win (1 free heavy slot(s))"
+at0226 'classes.heavy.busy=5'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=0' 'classes.heavy.busy=2'
+pick "${w26[@]}" POOL_MAX_BACKLOG=0
+want "heavy GitHub-hosted, ubuntu light free" github
+[[ "$heavy" == '"ubuntu-latest"' && "$light" == '"ubuntu-latest"' ]] || fail "heavy GitHub-hosted: $(cat "$tmp/out")"
+at0226
+pick "${w26[@]}" GITHUB_ACTOR='dependabot[bot]'
+want "02:26, Dependabot" github
+runners repo-runners 1 "self-hosted pool-ubuntu-light prod"
+pick "${w26[@]}"
+want "02:26, a production pool runner" github
+at0226
+http var-ubuntu 401
+pick "${w26[@]}"
+want "02:26, ubuntu unreadable" github
+at0226
+pick "${w26[@]}" POOL_CLASSES=heavy
+plain "02:26, heavy only" win
+wantr "02:26, heavy only: reason" win "win has 1 free heavy slot(s) (fill prefer)"
+pick "${w26[@]}" POOL_CLASSES=light
+plain "02:26, light only: rule 6 on light" ubuntu
+wantr "02:26, light only: reason" ubuntu "ubuntu has 2 free light slot(s)"
+
+echo "pool-pick: $cases cases passed (rules 1-9, fixtures, token handling, outputs)"

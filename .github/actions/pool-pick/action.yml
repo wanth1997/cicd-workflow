@@ -67,13 +67,13 @@ inputs:
 
 outputs:
   runner:
-    description: "The pick: a host id (win, ubuntu, ...) or github."
+    description: "The pick: a host id (win, ubuntu, ...) or github. With heavy in classes, the heavy jobs' host; light may run on another (runs_on_light)."
     value: ${{ steps.pick.outputs.runner }}
   runs_on_heavy:
     description: "JSON for runs-on of heavy jobs (use with fromJSON); pool-<host>-heavy-fast for the fast lane's marked branch."
     value: ${{ steps.pick.outputs.runs_on_heavy }}
   runs_on_light:
-    description: "JSON for runs-on of light jobs (use with fromJSON)."
+    description: "JSON for runs-on of light jobs (use with fromJSON); with heavy,light it can name another host than runner when that host has a free light slot (README rule 9)."
     value: ${{ steps.pick.outputs.runs_on_light }}
   reason:
     description: "One line: why this pick."
