@@ -30,6 +30,7 @@ while (($#)); do
 done
 printf '%s\n' "$url" >> "$FAKE_DIR/urls"
 case "$url" in
+  */actions/variables/POOL_FAST_LANE) route=mark ;;
   */actions/variables/POOL_STATUS_*) route="var-$(printf '%s' "${url##*POOL_STATUS_}" | tr '[:upper:]' '[:lower:]')" ;;
   */actions/runner-groups/*/runners\?*) route=group-runners ;;
   */actions/runners\?*) route=repo-runners ;;
@@ -43,7 +44,8 @@ if [[ -f "$FAKE_DIR/$route.status" ]]; then status="$(cat "$FAKE_DIR/$route.stat
 if [[ "$status" == fail ]]; then exit 7; fi
 if [[ -f "$FAKE_DIR/$route.body" ]]; then cp "$FAKE_DIR/$route.body" "$out"; else
   printf '{"message":"Not Found"}' > "$out"; status=404; fi
-printf 'HTTP/2 %s\r\ndate: %s\r\n\r\n' "$status" "$FAKE_DATE" > "$head"
+if [[ -n "${FAKE_NO_DATE:-}" ]]; then printf 'HTTP/2 %s\r\n\r\n' "$status" > "$head"; else
+  printf 'HTTP/2 %s\r\ndate: %s\r\n\r\n' "$status" "$FAKE_DATE" > "$head"; fi
 printf '%s' "$status"
 EOF
 chmod +x "$tmp/bin/curl"
@@ -55,9 +57,9 @@ fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
 var() {
   local host="$1" fixture="$2" age="$3"
   shift 3
-  python3 -I - "$fixtures/$fixture" "$age" "$tmp/var-$host.body" "$@" <<'PY'
-import datetime, json, sys
-src, age, dst, patches = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+  python3 -I - "$fixtures/$fixture" "$age" "$tmp/var-$host.body" "$fake_date" "$@" <<'PY'
+import datetime, email.utils, json, sys
+src, age, dst, date, patches = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]
 text = open(src, encoding="utf-8").read().strip()
 if patches:
     doc = json.loads(text)
@@ -71,7 +73,7 @@ if patches:
         else:
             node[keys[-1]] = json.loads(value)
     text = json.dumps(doc)
-now = datetime.datetime(2026, 11, 18, 3, 0, 0, tzinfo=datetime.timezone.utc)
+now = email.utils.parsedate_to_datetime(date)
 updated = (now - datetime.timedelta(seconds=age)).strftime("%Y-%m-%dT%H:%M:%SZ")
 json.dump({"name": "POOL_STATUS_X", "value": text, "created_at": "2026-11-01T00:00:00Z",
            "updated_at": updated}, open(dst, "w", encoding="utf-8"))
@@ -896,4 +898,418 @@ grep -q '^::error' <<<"$out" && fail "a head repo injected a workflow command"
 says "escaped" warning "(evil/r ::error::x%25)"
 [[ "$(grep -c '' "$tmp/out")" == 4 ]] || fail "GITHUB_OUTPUT is not four lines: $(cat "$tmp/out")"
 
-echo "pool-pick: $cases cases passed (rules 1-7, fixtures, token handling, outputs)"
+### Rule 8: the fast lane. The mark fixtures are copies of the format's own
+# examples (README.md), read at a time inside their window (18 Dec 12:00 UTC).
+# mark FIXTURE [PATH=JSON ...]: the POOL_FAST_LANE variable with the fixture's
+# value, patched like var; mark_value TEXT: a value as it is.
+mark() {
+  local fixture="$1"
+  shift
+  python3 -I - "$fixtures/$fixture" "$tmp/mark.body" "$@" <<'PY'
+import json, sys
+src, dst, patches = sys.argv[1], sys.argv[2], sys.argv[3:]
+text = open(src, encoding="utf-8").read().strip()
+if patches:
+    doc = json.loads(text)
+    for patch in patches:
+        path, _, value = patch.partition("=")
+        if value == "DELETE":
+            del doc[path]
+        else:
+            doc[path] = json.loads(value)
+    text = json.dumps(doc, ensure_ascii=False)
+json.dump({"name": "POOL_FAST_LANE", "value": text, "created_at": "2026-12-18T10:00:00Z",
+           "updated_at": "2026-12-18T10:00:00Z"}, open(dst, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  rm -f "$tmp/mark.status"
+}
+mark_value() {
+  python3 -I -c 'import json,sys; json.dump({"name":"POOL_FAST_LANE","value":sys.argv[1],"updated_at":"2026-12-18T10:00:00Z"},open(sys.argv[2],"w"))' \
+    "$1" "$tmp/mark.body"
+  rm -f "$tmp/mark.status"
+}
+# The fast world: win serves the fast label and is full (5 busy, 3 queued),
+# ubuntu has 2 free heavy slots, the mark is fast-lane-valid.json.
+fast_reset() {
+  reset
+  var win status-valid-win-fast.json 10
+  mark fast-lane-valid.json
+}
+marked=(GITHUB_REF_NAME=feat/urgent-fix)
+# fast CASE: the run went to win with the fast label; light keeps its label.
+fast() {
+  want "$1" win
+  [[ "$heavy" == '"pool-win-heavy-fast"' && "$light" == '"pool-win-light"' ]] ||
+    fail "$1: runs_on $(cat "$tmp/out")"
+  says "$1" notice "pool-pick: "
+  grep -qxF 'pool-pick fast lane: marked until 2026-12-19T10:00:00Z: runs_on_heavy is pool-win-heavy-fast' <<<"$out" ||
+    fail "$1: no fast lane line"$'\n'"$out"
+}
+# plain CASE RUNNER: RUNNER with its ordinary labels.
+plain() {
+  want "$1" "$2"
+  [[ "$heavy" == "\"pool-$2-heavy\"" && "$light" == "\"pool-$2-light\"" ]] || fail "$1: runs_on $(cat "$tmp/out")"
+}
+read_mark_once() {
+  [[ "$(grep -c '/actions/variables/POOL_FAST_LANE$' "$tmp/urls")" == 1 ]] || fail "$1: POOL_FAST_LANE not read once: $(cat "$tmp/urls")"
+}
+no_mark_read() {
+  ! grep -q POOL_FAST_LANE "$tmp/urls" || fail "$1: POOL_FAST_LANE was read: $(cat "$tmp/urls")"
+  ! grep -q '^pool-pick fast lane:' <<<"$out" || fail "$1: a fast lane line without a read"$'\n'"$out"
+}
+# lane CASE TEXT: the fast lane line says TEXT and the ordinary label was kept.
+lane() {
+  grep -qxF "pool-pick fast lane: $2: the ordinary label" <<<"$out" || fail "$1: fast lane line is not '$2'"$'\n'"$out"
+  grep -qxF "    pool-pick fast lane: $2: the ordinary label" "$tmp/summary" || fail "$1: fast lane line not in the summary"
+}
+# unsaid CASE: the words of said are in no log line, output or summary.
+unsaid() {
+  ! grep -qF -- "$2" <<<"$out" || fail "$1: said was printed"$'\n'"$out"
+  ! grep -qF -- "$2" "$tmp/out" "$tmp/summary" || fail "$1: said reached the outputs or the summary"
+}
+fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
+
+# The marked run takes win's fast label although win is full and ubuntu has room.
+fast_reset
+pick "${marked[@]}"
+fast "marked push"
+[[ "$reason" == "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (heavy slots full, it takes the next free one)" ]] ||
+  fail "marked push: reason '$reason'"
+says "marked push" notice "pool-pick: auto picks win: fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast"
+grep -qF 'fast lane: feat/urgent-fix is marked' "$tmp/summary" || fail "marked push: not in the summary"
+grep -q '^pool-pick detail: win state=accepting .* fast=pool-win-heavy-fast$' <<<"$out" || fail "marked push: no fast in the detail"$'\n'"$out"
+diff <(cat "$tmp/urls") <(printf '%s\n' \
+  https://api.github.com/repos/example-org/pool-status/actions/variables/POOL_STATUS_WIN \
+  https://api.github.com/repos/example-org/pool-status/actions/variables/POOL_STATUS_UBUNTU \
+  'https://api.github.com/repos/example-org/example-app/actions/runners?per_page=100&page=1' \
+  'https://api.github.com/orgs/example-org/actions/runner-groups/42/runners?per_page=100&page=1' \
+  https://api.github.com/repos/example-org/pool-status/actions/variables/POOL_FAST_LANE) ||
+  fail "marked push: wrong requests"
+grep -q sekrit "$tmp/args" && fail "marked push: the token reached curl's arguments"
+unsaid "marked push" "今天要上線"
+python3 -I - "$(grep '^::notice title=pool-pick::' <<<"$out" | sed 's/^::notice title=pool-pick:://')" <<'PY' || fail "the fast annotation does not match pool_report's PICK_RE"
+import re, sys
+m = re.search(r"pool-pick: (?P<mode>[A-Za-z0-9_-]+) picks (?P<runner>[a-z0-9]+): (?P<reason>.*)", sys.argv[1])
+assert m and m["runner"] == "win" and m["reason"].startswith("fast lane: "), sys.argv[1]
+PY
+[[ "$(grep -c '' "$tmp/out")" == 4 ]] || fail "marked push: GITHUB_OUTPUT is not four lines: $(cat "$tmp/out")"
+# Without the mark for this run: the pick and its outputs of rules 6 and 7.
+pick GITHUB_REF_NAME=main
+plain "another branch" ubuntu
+[[ "$reason" == "ubuntu has 2 free heavy slot(s)" ]] || fail "another branch: reason '$reason'"
+lane "another branch" "the mark in force is for another repository or branch"
+read_mark_once "another branch"
+cp "$tmp/out" "$tmp/out.unmarked"
+rm "$tmp/mark.body"
+pick "${marked[@]}"
+plain "no variable" ubuntu
+lane "no variable" "no mark"
+cmp -s "$tmp/out" "$tmp/out.unmarked" || fail "no variable: outputs differ from an unmarked branch's"
+for patch in 'repo="other-app"' 'repo="Example-App"' 'branch="feat/urgent-fix2"' 'branch="feat/Urgent-fix"'; do
+  mark fast-lane-valid.json "$patch"
+  pick "${marked[@]}"
+  plain "mark $patch" ubuntu
+  lane "mark $patch" "the mark in force is for another repository or branch"
+  cmp -s "$tmp/out" "$tmp/out.unmarked" || fail "mark $patch: outputs differ from an unmarked branch's"
+done
+mark fast-lane-valid.json
+pick "${marked[@]}" GITHUB_REPOSITORY=other-org/example-app
+plain "a repository of another owner than the status repo's" ubuntu
+lane "another owner" "the mark in force is for another repository or branch"
+# A pull request is its head branch; any other run its ref_name.
+pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=example-org/example-app GITHUB_HEAD_REF=feat/urgent-fix GITHUB_REF_NAME=7/merge
+fast "a pull request from the marked branch"
+pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=example-org/example-app GITHUB_HEAD_REF=feat/other GITHUB_REF_NAME=feat/urgent-fix
+plain "a pull request from another branch" ubuntu
+pick GITHUB_EVENT_NAME=push GITHUB_HEAD_REF=feat/urgent-fix GITHUB_REF_NAME=main
+plain "a push to main with a stray head_ref" ubuntu
+pick GITHUB_EVENT_NAME=workflow_dispatch "${marked[@]}"
+fast "workflow_dispatch on the marked branch"
+mark fast-lane-valid.json 'branch="main"'
+pick GITHUB_REF_NAME=main
+fast "the mark rewritten to main after the merge"
+mark fast-lane-valid.json 'branch="batch/20261218-0030"'
+pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=example-org/example-app GITHUB_HEAD_REF=batch/20261218-0030
+fast "a batch pull request"
+# The branch reaches pick.py through the environment only: a hostile name is data.
+mark fast-lane-valid.json
+# shellcheck disable=SC2016 # the name must reach pick.py unexpanded
+pick GITHUB_REF_NAME='$(touch pwned)`touch pwned`'
+plain "a branch name with shell syntax" ubuntu
+[[ ! -e "$tmp/pwned" && ! -e pwned ]] || fail "a branch name ran a command"
+grep -n 'run:' "$here/action.yml" | grep -qF "\${{" && fail "action.yml puts an expression inside run:"
+grep -qE 'head_ref|ref_name' "$here/action.yml" && fail "action.yml passes the branch through an expression"
+
+# The format's own examples, read as poolcfg.read_mark reads them (reader rules:
+# an unknown field is ignored).
+for fixture in fast-lane-valid fast-lane-invalid-extra-field; do
+  fast_reset
+  mark "$fixture.json"
+  pick "${marked[@]}"
+  fast "$fixture"
+done
+for fixture in fast-lane-invalid-format:"unreadable: branch is missing or malformed" \
+  fast-lane-invalid-no-words:"unreadable: said is missing or malformed" \
+  fast-lane-invalid-order:"unreadable: until is not after since" \
+  fast-lane-invalid-too-long:"unreadable: until is more than 24 hours after since"; do
+  fast_reset
+  mark "${fixture%%:*}.json"
+  pick "${marked[@]}"
+  plain "${fixture%%:*}" ubuntu
+  lane "${fixture%%:*}" "${fixture#*:}"
+  cmp -s "$tmp/out" "$tmp/out.unmarked" || fail "${fixture%%:*}: outputs differ from an unmarked branch's"
+done
+# The schema copy and pick.py agree on every field.
+python3 -I - "$here/pick.py" "$fixtures/fast-lane-v1.schema.json" <<'PY' || fail "pick.py does not match fast-lane-v1.schema.json"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("pick", sys.argv[1])
+pick = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pick)
+schema = json.load(open(sys.argv[2], encoding="utf-8"))
+props = schema["properties"]
+assert set(schema["required"]) == {"v", *pick.MARK_FIELDS}, schema["required"]
+assert set(props) == set(schema["required"]) and props["v"] == {"const": 1}, props
+for name, pattern in pick.MARK_FIELDS.items():
+    assert props[name]["pattern"] == "^" + pattern.pattern + "$", (name, props[name])
+    assert props[name]["type"] == "string"
+assert props["said"]["maxLength"] == pick.MARK_SAID_MAX
+assert set(props["said"]) == {"type", "pattern", "maxLength"}
+assert all(set(props[n]) == {"type", "pattern"} for n in ("repo", "branch", "since", "until"))
+PY
+cases=$((cases + 1))
+
+# More of the reading rules. Each value that is no mark keeps the ordinary pick.
+x200="$(printf '%200s' '' | tr ' ' x)"
+fast_reset
+nomark=(
+  'v=2' 'v=true' 'v="1"' 'v=DELETE' 'repo=DELETE' 'repo="-app"' 'repo="example_app"' 'branch="feat/urgent fix"'
+  'branch=""' 'since="2026-12-18 10:00:00"' 'since="2026-13-45T25:00:00Z"' 'until=1766138400' 'said=""'
+  'said="two\nlines"' 'said="cr\r"' 'said=null' "said=\"x$x200\""
+  'until="2026-12-18T09:59:59Z"'
+)
+for patch in "${nomark[@]}"; do
+  mark fast-lane-valid.json "$patch"
+  pick "${marked[@]}"
+  plain "mark $patch" ubuntu
+  grep -q '^pool-pick fast lane: unreadable: .*: the ordinary label$' <<<"$out" || fail "mark $patch: not unreadable"$'\n'"$out"
+done
+for patch in 'v=1.0' 'unknown={"a":1}' "said=\"$x200\"" 'said="說了 200 字以內"'; do
+  mark fast-lane-valid.json "$patch"
+  pick "${marked[@]}"
+  fast "a readable mark $patch"
+done
+for patch in 'repo="a"' "branch=\"${x200//x/b}\""; do
+  mark fast-lane-valid.json "$patch"
+  pick "${marked[@]}"
+  plain "a readable mark $patch for another run" ubuntu
+  lane "a readable mark $patch for another run" "the mark in force is for another repository or branch"
+done
+mark fast-lane-valid.json 'said="SAID-WORDS-NOT-FOR-LOGS"' 'extra="SAID-WORDS-NOT-FOR-LOGS"'
+pick "${marked[@]}"
+fast "said with unknown fields"
+unsaid "said with unknown fields" SAID-WORDS-NOT-FOR-LOGS
+mark fast-lane-valid.json "said=\"SAID-WORDS-NOT-FOR-LOGS$x200\""
+pick "${marked[@]}"
+plain "said too long" ubuntu
+lane "said too long" "unreadable: said is longer than 200 characters"
+unsaid "said too long" SAID-WORDS-NOT-FOR-LOGS
+for value in 'not json' '[1]' '"text"' '' '{"v":1}'; do
+  mark_value "$value"
+  pick "${marked[@]}"
+  plain "mark value '$value'" ubuntu
+  grep -q '^pool-pick fast lane: unreadable: ' <<<"$out" || fail "mark value '$value': not unreadable"$'\n'"$out"
+done
+# A failed read is no mark and never fails the pick.
+mark fast-lane-valid.json
+for code in 403 500 fail; do
+  http mark "$code"
+  pick "${marked[@]}"
+  plain "the mark read answers $code" ubuntu
+done
+lane "the mark read fails" "not read: request failed (curl exit 7)"
+http mark 403
+pick "${marked[@]}"
+lane "the mark read answers 403" "not read: request failed (HTTP 403)"
+printf '{"name":"POOL_FAST_LANE"}' > "$tmp/mark.body"
+rm -f "$tmp/mark.status"
+pick "${marked[@]}"
+lane "a variable without a value" "not read: the variable has no value"
+printf 'not json' > "$tmp/mark.body"
+pick "${marked[@]}"
+lane "a response that is not JSON" "not read: response is not json"
+
+# In force from since (5 minutes of skew) until until, by the GitHub clock.
+for when in "Fri, 18 Dec 2026 09:55:00 GMT:fast" "Fri, 18 Dec 2026 09:54:59 GMT:not begun: since 2026-12-18T10:00:00Z" \
+  "Sat, 19 Dec 2026 09:59:59 GMT:fast" "Sat, 19 Dec 2026 10:00:00 GMT:ended: until 2026-12-19T10:00:00Z" \
+  "Sun, 20 Dec 2026 10:00:00 GMT:ended: until 2026-12-19T10:00:00Z"; do
+  fake_date="${when%% GMT:*} GMT"
+  fast_reset
+  pick "${marked[@]}"
+  if [[ "${when#* GMT:}" == fast ]]; then fast "at $fake_date"; else
+    plain "at $fake_date" ubuntu
+    lane "at $fake_date" "${when#* GMT:}"
+  fi
+done
+# Without a Date header the runner's clock decides, as for the status age.
+iso() { python3 -I -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime(sys.argv[2]))' "$1" "$2"; }
+now_s="$(python3 -I -c 'import time; print(int(time.time()))')"
+fake_date="$(iso "$now_s" '%a, %d %b %Y %H:%M:%S GMT')"
+fast_reset
+until_ok="$(iso $((now_s + 3600)) %Y-%m-%dT%H:%M:%SZ)"
+mark fast-lane-valid.json "since=\"$(iso $((now_s - 3600)) %Y-%m-%dT%H:%M:%SZ)\"" "until=\"$until_ok\""
+pick "${marked[@]}" FAKE_NO_DATE=1
+want "no Date header, in force by the runner's clock" win
+[[ "$heavy" == '"pool-win-heavy-fast"' ]] || fail "no Date header, in force: runs_on_heavy $heavy"
+grep -qxF "pool-pick fast lane: marked until $until_ok: runs_on_heavy is pool-win-heavy-fast" <<<"$out" ||
+  fail "no Date header, in force: no fast lane line"$'\n'"$out"
+until_past="$(iso $((now_s - 60)) %Y-%m-%dT%H:%M:%SZ)"
+mark fast-lane-valid.json "since=\"$(iso $((now_s - 3600)) %Y-%m-%dT%H:%M:%SZ)\"" "until=\"$until_past\""
+pick "${marked[@]}" FAKE_NO_DATE=1
+plain "no Date header, ended by the runner's clock" ubuntu
+lane "no Date header, ended by the runner's clock" "ended: until $until_past"
+fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
+
+# Only a fresh, accepting host that serves this run and has fast gets the label,
+# and only then is the mark read.
+fast_reset
+var win status-valid-win-accepting.json 10
+pick "${marked[@]}"
+plain "no host has fast (before the install, after a rollback)" ubuntu
+no_mark_read "no host has fast"
+for patch in 'state="held"' 'state="paused"' 'state="draining"' 'repos=["pool-canary"]'; do
+  var win status-valid-win-fast.json 10 "$patch"
+  pick "${marked[@]}"
+  plain "win with fast, $patch" ubuntu
+  no_mark_read "win with fast, $patch"
+done
+var win status-valid-win-fast.json 121
+pick "${marked[@]}"
+plain "win with fast, offline" ubuntu
+no_mark_read "win with fast, offline"
+# Heavy slots 0 is an xl job borrowing them all (status.md "Admission"), not a
+# host without heavy: the marked run still takes win's fast label, the next free
+# one. Without a mark for this run the pick is the one without `fast`.
+lent=('classes.heavy.slots=0' 'classes.heavy.busy=0' 'classes.heavy.queued=2' 'classes.xl.busy=1')
+fast_reset
+var win status-valid-win-fast.json 10 "${lent[@]}"
+pick "${marked[@]}"
+fast "win's heavy slots lent to xl"
+[[ "$reason" == "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (heavy slots full, it takes the next free one)" ]] ||
+  fail "win's heavy slots lent to xl: reason '$reason'"
+pick "${marked[@]}" POOL_MODE=win
+fast "win's heavy slots lent to xl, pinned win"
+pick "${marked[@]}" POOL_CLASSES=heavy
+fast "win's heavy slots lent to xl, heavy only"
+var ubuntu status-valid-ubuntu-accepting.json 10
+pick "${marked[@]}"
+fast "win's heavy slots lent to xl, a repository only win serves"
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]'
+for run in "GITHUB_REF_NAME=main" "GITHUB_REF_NAME=main POOL_MODE=win" "GITHUB_REF_NAME=main ONLY_WIN=1"; do
+  if [[ "$run" == *ONLY_WIN* ]]; then var ubuntu status-valid-ubuntu-accepting.json 10; fi
+  var win status-valid-win-fast.json 10 "${lent[@]}" 'fast=DELETE'
+  # shellcheck disable=SC2086 # the words of run are VAR=VALUE arguments
+  pick $run
+  cp "$tmp/out" "$tmp/out.nofast"
+  var win status-valid-win-fast.json 10 "${lent[@]}"
+  # shellcheck disable=SC2086
+  pick $run
+  cmp -s "$tmp/out" "$tmp/out.nofast" || fail "lent, unmarked ($run): outputs differ from a status without fast"$'\n'"$(cat "$tmp/out.nofast")"$'\n'"$(cat "$tmp/out")"
+  cases=$((cases + 1))
+done
+[[ "$got" == github ]] || fail "lent, unmarked, only win serves: want github, got $got"
+# A host without a light slot still cannot take a run that asks for light.
+fast_reset
+var win status-valid-win-fast.json 10 'classes.light.slots=0' 'classes.light.busy=0'
+pick "${marked[@]}"
+plain "win with fast, no light slot" ubuntu
+no_mark_read "win with fast, no light slot"
+pick "${marked[@]}" POOL_CLASSES=heavy
+fast "win with fast, no light slot, heavy only"
+# A fast win cannot take the run: the ordinary choice; nothing at all is GitHub-hosted then.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
+var win status-valid-win-fast.json 10 'state="paused"'
+pick "${marked[@]}" POOL_MAX_BACKLOG=0
+want "win paused, ubuntu full, max-backlog 0" github
+# A fast field pick cannot use is no fast: the label is never given.
+for patch in 'fast.label="pool-win-light-fast"' 'fast.label="pool-ubuntu-heavy-fast"' 'fast.label=7' 'fast.marked="yes"' \
+  'fast.busy=-1' 'fast.queued=DELETE' 'fast=[]' 'fast=DELETE'; do
+  fast_reset
+  var win status-valid-win-fast.json 10 "$patch"
+  pick "${marked[@]}"
+  plain "win with $patch" ubuntu
+  no_mark_read "win with $patch"
+  grep -q 'fast=' <<<"$out" && fail "win with $patch: a fast label in the detail"$'\n'"$out"
+done
+fast_reset
+var win status-invalid-fast-label.json 10
+pick "${marked[@]}"
+plain "status-invalid-fast-label" ubuntu
+no_mark_read "status-invalid-fast-label"
+pick "${marked[@]}" POOL_MODE=win
+plain "status-invalid-fast-label, pinned win" win
+var win status-valid-win-fast.json 10 'fast.marked=false' 'fast.busy=2' 'fast.queued=0'
+pick "${marked[@]}"
+fast "fast.marked false: the host has not read the mark yet"
+fast_reset
+pick GITHUB_REF_NAME=feat/urgent-fix POOL_MODE=win
+fast "pinned win, marked"
+# The fast lane goes before max-backlog, slowdown and fill; free slots are said.
+fast_reset
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
+pick "${marked[@]}" POOL_MAX_BACKLOG=0
+fast "marked, every host full, max-backlog 0"
+pick GITHUB_REF_NAME=main POOL_MAX_BACKLOG=0
+want "unmarked, every host full, max-backlog 0" github
+fast_reset
+pick "${marked[@]}" POOL_SLOWDOWN=win=10 POOL_HEAVY_JOBS=9
+fast "marked, slowdown would pick ubuntu"
+pick "${marked[@]}" POOL_FILL=prefer
+fast "marked, fill prefer ubuntu"
+pick "${marked[@]}" POOL_MODE=pool
+fast "marked, mode pool"
+var win status-valid-win-fast.json 10 'classes.heavy.busy=1' 'classes.heavy.queued=0'
+pick "${marked[@]}"
+fast "marked, win has room"
+[[ "$reason" == "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (4 free heavy slot(s))" ]] ||
+  fail "marked, win has room: reason '$reason'"
+# Two hosts with fast: the one with the most free heavy slots.
+fast_reset
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' \
+  'fast={"label":"pool-ubuntu-heavy-fast","marked":true,"busy":0,"queued":0}'
+pick "${marked[@]}"
+want "two hosts with fast" ubuntu
+[[ "$heavy" == '"pool-ubuntu-heavy-fast"' && "$light" == '"pool-ubuntu-light"' ]] || fail "two hosts with fast: $(cat "$tmp/out")"
+# Modes and rules that come first are unchanged; a light-only workflow has no fast lane.
+fast_reset
+pick "${marked[@]}" POOL_MODE=ubuntu
+plain "marked, pinned ubuntu" ubuntu
+no_mark_read "marked, pinned ubuntu"
+var win status-valid-win-fast.json 10 'state="held"'
+pick "${marked[@]}" POOL_MODE=win
+plain "marked, pinned win held: waits with the ordinary label" win
+says "pinned win held, marked" warning "pinned to win, held: the jobs wait for it"
+no_mark_read "marked, pinned win held"
+fast_reset
+pick "${marked[@]}" POOL_CLASSES=light
+plain "marked, light only: a light tie to prefer ubuntu" ubuntu
+no_mark_read "marked, light only"
+pick "${marked[@]}" POOL_CLASSES=heavy
+fast "marked, heavy only"
+pick "${marked[@]}" POOL_MODE=github
+want "marked, mode github" github
+no_lookup "marked, mode github"
+pick "${marked[@]}" GITHUB_ACTOR='dependabot[bot]'
+want "marked, Dependabot" github
+no_lookup "marked, Dependabot"
+runners repo-runners 1 "self-hosted pool-win-heavy prod"
+pick "${marked[@]}"
+want "marked, a production pool runner" github
+no_mark_read "marked, a production pool runner"
+fast_reset
+http var-ubuntu 401
+pick "${marked[@]}"
+want "marked, ubuntu unreadable" github
+no_mark_read "marked, ubuntu unreadable"
+fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
+
+echo "pool-pick: $cases cases passed (rules 1-8, fixtures, token handling, outputs)"
