@@ -9,7 +9,7 @@ inputs:
     required: false
     default: ""
   token:
-    description: "Read-only token: status variables, the repository runner list, the runner group's runners."
+    description: "Read-only token: status variables (POOL_STATUS_<HOST>, POOL_FAST_LANE), the repository runner list, the runner group's runners."
     required: false
     default: ""
   status-repo:
@@ -70,7 +70,7 @@ outputs:
     description: "The pick: a host id (win, ubuntu, ...) or github."
     value: ${{ steps.pick.outputs.runner }}
   runs_on_heavy:
-    description: "JSON for runs-on of heavy jobs (use with fromJSON)."
+    description: "JSON for runs-on of heavy jobs (use with fromJSON); pool-<host>-heavy-fast for the fast lane's marked branch."
     value: ${{ steps.pick.outputs.runs_on_heavy }}
   runs_on_light:
     description: "JSON for runs-on of light jobs (use with fromJSON)."
