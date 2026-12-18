@@ -48,6 +48,10 @@ inputs:
     description: "Main-class jobs this run expects (a positive integer, 1 when empty); used by slowdown only."
     required: false
     default: ""
+  light-jobs:
+    description: "Light jobs this run has (a positive integer, 1 when empty); used by rule 9 only: light stays on heavy's host while it has this many free light slots, and with fewer (but some) free there moves only to a host with more free light slots."
+    required: false
+    default: "1"
   max-backlog:
     description: "Empty: a full pool queues. N: GitHub-hosted when more than N jobs would wait, this run included."
     required: false
@@ -73,7 +77,7 @@ outputs:
     description: "JSON for runs-on of heavy jobs (use with fromJSON); pool-<host>-heavy-fast for the fast lane's marked branch."
     value: ${{ steps.pick.outputs.runs_on_heavy }}
   runs_on_light:
-    description: "JSON for runs-on of light jobs (use with fromJSON); with heavy,light it can name another host than runner when that host has a free light slot or a smaller light backlog (README rule 9)."
+    description: "JSON for runs-on of light jobs (use with fromJSON); with heavy,light it can name another host than runner when that host has a free light slot, more free light slots for light-jobs, or a smaller light backlog (README rule 9)."
     value: ${{ steps.pick.outputs.runs_on_light }}
   reason:
     description: "One line: why this pick."
@@ -97,6 +101,7 @@ runs:
         POOL_MAX_BACKLOG: ${{ inputs.max-backlog }}
         POOL_SLOWDOWN: ${{ inputs.slowdown }}
         POOL_HEAVY_JOBS: ${{ inputs.heavy-jobs }}
+        POOL_LIGHT_JOBS: ${{ inputs.light-jobs }}
         POOL_RUNNER_GROUP_ID: ${{ inputs.runner-group-id }}
         POOL_PR_HEAD_REPO: ${{ inputs.pr-head-repo }}
         POOL_REPO_VISIBILITY: ${{ inputs.repository-visibility }}

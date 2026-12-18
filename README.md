@@ -138,11 +138,18 @@ For valid inputs it applies these rules in order.
    words of `said` are never printed.
 9. Light host. When the run uses both classes, its heavy jobs are on a pool
    host (rules 6 to 8, the fast lane included) and `mode` is not a host id,
-   the light jobs stay on that host while it is fresh, accepting and has a
-   free light slot. Otherwise they go to another host that is fresh,
-   accepting, lists this repository and has light slots (it needs no heavy
-   slot) and has a free light slot, the most free first (a tie goes to
-   `prefer`, then to the order of `hosts`). When every light slot is taken
+   the light jobs stay on that host while it is fresh, accepting and has at
+   least `light-jobs` (n, 1 when empty) free light slots. The other hosts
+   that may take them are fresh, accept, list this repository and have
+   light slots (they need no heavy slot). With fewer than n but more than 0
+   free light slots on the heavy jobs' host, the light jobs go to such a
+   host with more free light slots than the heavy jobs' host, the most free
+   first (a tie goes to `prefer`, then to the order of `hosts`), and
+   otherwise stay; the reason then ends with, for example,
+   `; light on ubuntu: it has 2 free light slot(s), 1 on win for 2 light jobs`.
+   With n = 1 this case never arises. With no free light slot on the heavy
+   jobs' host they go to such a host with a free light slot, the most free
+   first, with the same tie-break. When every light slot is taken
    they go to such a host with fewer waiting light jobs than the heavy jobs'
    host, the fewest first, and a tie keeps them with heavy. When `pool` waits on a host that
    is stale or not accepting (rule 7), its light slots serve nobody: light
@@ -169,6 +176,7 @@ it, "Re-run all jobs" picks again.
 | `fill` | `spread` when empty | `spread`: most free slots first; `prefer`: `prefer` first while it has a free slot (rule 6); not used when `slowdown` is set; anything else fails the step |
 | `slowdown` | empty | Empty: `fill` decides (rule 6). `<host>=<factor>[,<host>=<factor>]`: each host from `hosts` at most once, factor a decimal from 1.0 to 10.0 with at most two decimal places, a host not listed is 1.0; `auto` and `pool` pick the smallest finish (rule 6). Usually `vars.POOL_SLOWDOWN`. Anything else fails the step. |
 | `heavy-jobs` | `1` when empty | Main-class jobs this run expects, a positive integer (up to six digits); used only with `slowdown`. Anything else fails the step. |
+| `light-jobs` | `1` | Light jobs this run has, a positive integer (up to six digits; empty is 1); used only by rule 9. Anything else fails the step. |
 | `max-backlog` | empty | An empty input allows unlimited queuing. With a limit of N (up to six decimal digits), `auto` selects GitHub-hosted if more than N jobs would wait, including this run. |
 | `runner-group-id` | none, required for a pool pick | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID selects GitHub-hosted. |
 | `pr-head-repo` | `github.event.pull_request.head.repo.full_name` | head repository of a pull request |

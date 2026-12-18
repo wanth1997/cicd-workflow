@@ -1,0 +1,1 @@
+pool-pick rule 9 counts the run's light jobs: new optional input `light-jobs` (a positive integer, 1 when empty). Light stays on heavy's host while it has at least that many free light slots; with fewer but some free, light moves only to an eligible host with more free light slots. Without the input the picks are what v0.16.0 gives. 466 test cases pass.
