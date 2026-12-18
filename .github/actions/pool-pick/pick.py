@@ -46,14 +46,19 @@ Rules, in order:
    unreadable, malformed, not yet begun or ended mark, or a failed read, is
    no mark: the pick of rules 6 and 7, unchanged.
 9. Light host: a run that uses heavy and light, with heavy on a pool host
-   and mode not a host id. The light jobs stay on heavy's host while it is
-   fresh, accepting and has a free light slot. Otherwise they go to another
-   host that is fresh, accepting, lists this repository and has light slots
-   (heavy slots are not needed), with a free light slot, the most free
-   first (a tie goes to `prefer`, then the hosts order); else to such a
-   host with a smaller light backlog than heavy's host, the smallest first
-   (any such host when mode pool waits on a stale or not accepting host,
-   rule 7); else they stay. fill, slowdown and max-backlog are not used.
+   and mode not a host id; n is light-jobs (1 when empty). The light jobs
+   stay on heavy's host while it is fresh, accepting and has at least n
+   free light slots. The other hosts that may take them are fresh,
+   accepting, list this repository and have light slots (heavy slots are
+   not needed). With fewer than n but more than 0 free there, they go to
+   such a host with more free light slots than heavy's host, the most free
+   first (a tie goes to `prefer`, then the hosts order); else they stay.
+   With none free there (or heavy's host not fresh and accepting), they go
+   to such a host with a free light slot, the most free first, the same
+   tie-break; else to such a host with a smaller light backlog than heavy's
+   host, the smallest first (any such host when mode pool waits on a stale
+   or not accepting host, rule 7); else they stay. With n = 1 the middle
+   case never arises. fill, slowdown and max-backlog are not used.
    `runner` stays heavy's host; the reason, and so the pick line, ends with
    "; light on <host>: ..." when light moves, and nothing changes when it
    stays.
@@ -196,6 +201,9 @@ def read_inputs():
     heavy_jobs = env("POOL_HEAVY_JOBS") or "1"
     if not re.fullmatch(r"[1-9][0-9]{0,5}", heavy_jobs):
         raise InputError("heavy-jobs must be empty or a positive integer")
+    light_jobs = env("POOL_LIGHT_JOBS") or "1"
+    if not re.fullmatch(r"[1-9][0-9]{0,5}", light_jobs):
+        raise InputError("light-jobs must be empty or a positive integer")
     group = env("POOL_RUNNER_GROUP_ID")
     status_repo = env("POOL_STATUS_REPO")
     if raw_mode != "github" and not REPO_RE.match(status_repo):
@@ -213,6 +221,7 @@ def read_inputs():
         "max_backlog": int(max_backlog) if max_backlog else None,
         "slowdown": slowdown,
         "heavy_jobs": int(heavy_jobs),
+        "light_jobs": int(light_jobs),
         "group": group,
         "status_repo": status_repo,
         "repository": repository,
@@ -644,12 +653,21 @@ def light_host(cfg, hosts, heavy):
     # mode pool may wait on a host that is stale or not accepting (rule 7): its
     # light slots serve nobody, so any candidate beats it.
     ready = heavy["fresh"] and heavy["state"] == "accepting"
-    if ready and heavy["free"]["light"] > 0:
+    jobs, here = cfg["light_jobs"], heavy["free"]["light"]
+    if ready and here >= jobs:
         return None, None
-    there = (f"{heavy['host']} none" if ready
-             else f"{heavy['host']} is {', '.join(host_problems(heavy, cfg))}")
     others = [h for h in hosts if h["host"] != heavy["host"] and h["listed"] and h["slots"]["light"] > 0
               and h["fresh"] and h["state"] == "accepting"]
+    if ready and here > 0:
+        # Some but not all of the run's light jobs fit here: move only for more room.
+        more = [h for h in others if h["free"]["light"] > here]
+        if not more:
+            return None, None
+        best = order(more, lambda h: -h["free"]["light"], cfg)[0]
+        return best["host"], (f"light on {best['host']}: it has {best['free']['light']} free light slot(s), "
+                              f"{here} on {heavy['host']} for {jobs} light jobs")
+    there = (f"{heavy['host']} none" if ready
+             else f"{heavy['host']} is {', '.join(host_problems(heavy, cfg))}")
     roomy = [h for h in others if h["free"]["light"] > 0]
     if roomy:
         best = order(roomy, lambda h: -h["free"]["light"], cfg)[0]
