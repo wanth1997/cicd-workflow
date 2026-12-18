@@ -1450,6 +1450,115 @@ grep -qxF 'pool-pick fast lane: marked until 2026-12-19T10:00:00Z: runs_on_heavy
 pick "${marked[@]}" POOL_MODE=win
 fast "fast lane, win light full, pinned win: light stays"
 fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
+# light-jobs n: light stays while heavy's host has n free light slots; with
+# fewer but some free there it moves only to a host with more free light slots.
+# The 2026-12-18 numbers (two light jobs): win heavy
+# 5 slots/3 free, light 1 slot/1 free; ubuntu heavy 2 slots/2 free, light 2
+# slots/2 free (at1218 busy=0) or 2 slots/1 free (at1218 busy=1).
+at1218() {
+  reset
+  var win status-valid-win-accepting.json 11 'classes.heavy.slots=5' 'classes.heavy.busy=2'
+  var ubuntu status-valid-ubuntu-accepting.json 28 'repos=["example-app"]' "classes.light.busy=$1"
+}
+at1218 0
+pick POOL_LIGHT_JOBS=2
+apart "12-18, light-jobs 2, ubuntu 2 free: light on ubuntu" win ubuntu
+wantr "12-18, light-jobs 2, ubuntu 2 free: reason" win \
+  "win has 3 free heavy slot(s); light on ubuntu: it has 2 free light slot(s), 1 on win for 2 light jobs"
+says "12-18, light-jobs 2" notice "pool-pick: auto picks win: win has 3 free heavy slot(s); light on ubuntu: it has 2 free light slot(s), 1 on win for 2 light jobs"
+grep -q '^pool-pick detail: win state=accepting age=11s .* heavy=5 slots/3 free light=1 slots/1 free$' <<<"$out" || fail "12-18: win detail"$'\n'"$out"
+grep -q '^pool-pick detail: ubuntu state=accepting age=28s .* heavy=2 slots/2 free light=2 slots/2 free$' <<<"$out" || fail "12-18: ubuntu detail"$'\n'"$out"
+for n in '' 1; do
+  pick POOL_LIGHT_JOBS="$n"
+  plain "12-18, light-jobs '$n', ubuntu 2 free: light stays" win
+  wantr "12-18, light-jobs '$n', ubuntu 2 free: reason" win "win has 3 free heavy slot(s)"
+done
+at1218 1
+for n in '' 1 2; do
+  pick POOL_LIGHT_JOBS="$n"
+  plain "12-18, light-jobs '$n', 1 free on both: light stays" win
+  wantr "12-18, light-jobs '$n', 1 free on both: reason" win "win has 3 free heavy slot(s)"
+done
+# More free than heavy's host is not enough for n: the most free still goes.
+at1218 0
+pick POOL_LIGHT_JOBS=3
+apart "light-jobs 3, win 1 free, ubuntu 2" win ubuntu
+wantr "light-jobs 3: reason" win \
+  "win has 3 free heavy slot(s); light on ubuntu: it has 2 free light slot(s), 1 on win for 3 light jobs"
+# heavy's host has n free: light stays, even when another host has more.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=2' 'classes.light.slots=2'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.slots=4' 'classes.light.busy=0'
+pick POOL_LIGHT_JOBS=2
+plain "light-jobs 2, win 2 free, ubuntu 4: light stays" win
+wantr "light-jobs 2, win 2 free: reason" win "win has 3 free heavy slot(s)"
+pick POOL_LIGHT_JOBS=3
+apart "light-jobs 3, win 2 free, ubuntu 4: light on ubuntu" win ubuntu
+wantr "light-jobs 3, win 2 free, ubuntu 4: reason" win \
+  "win has 3 free heavy slot(s); light on ubuntu: it has 4 free light slot(s), 2 on win for 3 light jobs"
+# The most free first; a tie goes to prefer, then the hosts order.
+at1218 0
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]' 'classes.light.slots=3' 'classes.light.busy=0'
+pick POOL_LIGHT_JOBS=2 POOL_HOSTS=win,ubuntu,ubuntu2
+apart "light-jobs 2: ubuntu2 3 free beats ubuntu 2" win ubuntu2
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]' 'classes.light.busy=0'
+pick POOL_LIGHT_JOBS=2 POOL_HOSTS=win,ubuntu2,ubuntu
+apart "light-jobs 2: a tie goes to prefer ubuntu" win ubuntu
+pick POOL_LIGHT_JOBS=2 POOL_HOSTS=win,ubuntu2,ubuntu POOL_PREFER=win
+apart "light-jobs 2: a tie, prefer win is heavy's: the hosts order" win ubuntu2
+rm -f "$tmp/var-ubuntu2.body"
+# Only a host rule 9 may use takes light.
+for patch in 'state="held"' 'state="draining"' 'repos=["pool-canary"]'; do
+  at1218 0
+  var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=0' "$patch"
+  pick POOL_LIGHT_JOBS=2
+  plain "light-jobs 2, ubuntu $patch: light stays" win
+done
+at1218 0
+var ubuntu status-valid-ubuntu-accepting.json 121 'repos=["example-app"]' 'classes.light.busy=0'
+pick POOL_LIGHT_JOBS=2
+plain "light-jobs 2, ubuntu offline: light stays" win
+# 0 free on heavy's host: what light-jobs 1 gives.
+for n in 1 2 5; do
+  at0226
+  pick "${w26[@]}" POOL_LIGHT_JOBS=$n
+  apart "02:26, light-jobs $n" win ubuntu
+  wantr "02:26, light-jobs $n: reason" win "win has 1 free heavy slot(s) (fill prefer); light on ubuntu: it has 2 free light slot(s), win none"
+  var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=1'
+  pick "${w26[@]}" POOL_LIGHT_JOBS=$n
+  apart "02:26 light full, light-jobs $n" win ubuntu
+  wantr "02:26 light full, light-jobs $n: reason" win \
+    "win has 1 free heavy slot(s) (fill prefer); light on ubuntu: light slots full, queued on ubuntu (2 job(s) waiting, this run included; 6 on win)"
+done
+# Exactly 0 free on heavy's host (busy 1, queued 0) with light-jobs 2: the
+# none-free path, as light-jobs 1 gives.
+at1218 0
+var win status-valid-win-accepting.json 11 'classes.heavy.slots=5' 'classes.heavy.busy=2' 'classes.light.busy=1'
+for n in 1 2; do
+  pick POOL_LIGHT_JOBS=$n
+  apart "win light 0 free, light-jobs $n" win ubuntu
+  wantr "win light 0 free, light-jobs $n: reason" win \
+    "win has 3 free heavy slot(s); light on ubuntu: it has 2 free light slot(s), win none"
+done
+var ubuntu status-valid-ubuntu-accepting.json 28 'repos=["example-app"]' 'classes.light.busy=2'
+pick POOL_LIGHT_JOBS=2
+plain "win light 0 free, ubuntu 0 free, light-jobs 2: a backlog tie stays" win
+wantr "win light 0 free, ubuntu 0 free, light-jobs 2: reason" win "win has 3 free heavy slot(s)"
+# A host id keeps light with heavy; one class ignores light-jobs.
+at1218 0
+pick POOL_LIGHT_JOBS=2 POOL_MODE=win
+plain "light-jobs 2, pinned win" win
+pick POOL_LIGHT_JOBS=2 POOL_CLASSES=heavy
+plain "light-jobs 2, heavy only" win
+# A malformed light-jobs fails before anything is read.
+for bad in 0 -1 x 1.5 01 1234567 ' 2x' ２; do
+  pick POOL_LIGHT_JOBS="$bad"
+  cases=$((cases + 1))
+  [[ "$code" == 1 && -z "$got" ]] || fail "light-jobs '$bad' was accepted: exit $code, runner '$got'"
+  grep -qF '::error title=pool-pick::light-jobs must be empty or a positive integer' <<<"$out" ||
+    fail "light-jobs '$bad': no light-jobs error"$'\n'"$out"
+  no_lookup "light-jobs '$bad'"
+done
 # Unchanged: a host id, GitHub-hosted heavy, untrusted, production, unreadable, one class.
 at0226
 pick "${w26[@]}" POOL_MODE=win
