@@ -41,11 +41,15 @@ inputs:
     required: false
     default: ""
   slowdown:
-    description: "Empty (the default): fill decides. <host>=<factor>[,<host>=<factor>], hosts from hosts, factor 1.0 to 10.0 (at most two decimals; a host not listed is 1.0): auto and pool pick the candidate with the smallest finish = ceil((busy + queued + heavy-jobs) / slots) x factor on the main class, a tie to prefer. Usually vars.POOL_SLOWDOWN. A malformed value fails the step."
+    description: "Empty (the default): fill decides. <host>=<factor>[,<host>=<factor>], each host a distinct valid host id (not auto, pool or github), factor 1.0 to 10.0 (at most two decimals; a host not listed is 1.0): auto and pool pick the smallest finish on the main class, a tie to prefer. A valid host id not listed in hosts is ignored with a warning. Usually vars.POOL_SLOWDOWN. A malformed value fails the step."
     required: false
     default: ""
   heavy-jobs:
-    description: "Main-class jobs this run expects (a positive integer, 1 when empty); used by slowdown only."
+    description: "Main-class jobs this run expects (a positive integer, 1 when empty); used by slowdown and split-heavy, and sets the length of runs_on_heavy_jobs and heavy_runners."
+    required: false
+    default: ""
+  split-heavy:
+    description: "Split heavy-jobs across accepting hosts by greedy expected finish: true or false (empty is false). Anything else fails the step. Without true, all heavy jobs go to one host."
     required: false
     default: ""
   light-jobs:
@@ -71,10 +75,10 @@ inputs:
 
 outputs:
   runner:
-    description: "The pick: a host id (win, ubuntu, ...) or github. With heavy in classes, the heavy jobs' host; light may run on another (runs_on_light)."
+    description: "The pick: a host id (win, ubuntu, ...) or github. With heavy in classes, the heavy jobs' host (with split-heavy across multiple hosts, the host with the most heavy jobs, tie to prefer); light may run on another (runs_on_light)."
     value: ${{ steps.pick.outputs.runner }}
   runs_on_heavy:
-    description: "JSON for runs-on of heavy jobs (use with fromJSON); pool-<host>-heavy-fast for the fast lane's marked branch."
+    description: "JSON for runs-on of heavy jobs (use with fromJSON); pool-<host>-heavy-fast for the fast lane's marked branch, or runs_on_heavy_jobs[0] (fastest host) with split-heavy."
     value: ${{ steps.pick.outputs.runs_on_heavy }}
   runs_on_light:
     description: "JSON for runs-on of light jobs (use with fromJSON); with heavy,light it can name another host than runner when that host has a free light slot, more free light slots for light-jobs, or a smaller light backlog (README rule 9)."
@@ -82,6 +86,15 @@ outputs:
   reason:
     description: "One line: why this pick."
     value: ${{ steps.pick.outputs.reason }}
+  runs_on_heavy_jobs:
+    description: "JSON array of runs-on values, one per heavy job (length heavy-jobs), ordered fastest host first (slowdown factor, prefer, hosts)."
+    value: ${{ steps.pick.outputs.runs_on_heavy_jobs }}
+  heavy_runners:
+    description: "JSON array of host ids (or github), one per heavy job, aligned with runs_on_heavy_jobs."
+    value: ${{ steps.pick.outputs.heavy_runners }}
+  heavy_slowdown:
+    description: "Slowdown factor of runner as a decimal string (e.g. 1.0, 2.2); 1.0 for github or when slowdown is unset."
+    value: ${{ steps.pick.outputs.heavy_slowdown }}
 
 runs:
   using: composite
@@ -101,6 +114,7 @@ runs:
         POOL_MAX_BACKLOG: ${{ inputs.max-backlog }}
         POOL_SLOWDOWN: ${{ inputs.slowdown }}
         POOL_HEAVY_JOBS: ${{ inputs.heavy-jobs }}
+        POOL_SPLIT_HEAVY: ${{ inputs.split-heavy }}
         POOL_LIGHT_JOBS: ${{ inputs.light-jobs }}
         POOL_RUNNER_GROUP_ID: ${{ inputs.runner-group-id }}
         POOL_PR_HEAD_REPO: ${{ inputs.pr-head-repo }}
