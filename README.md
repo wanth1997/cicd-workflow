@@ -105,7 +105,23 @@ For valid inputs it applies these rules in order.
    reason lists every candidate's finish, best first, for example
    `ubuntu finish 11.0 < win 14.0 (slowdown)`. `max-backlog` still applies
    only when every candidate is full, to the jobs that would wait on the
-   host picked.
+   host picked. A valid host id in `slowdown` that is not listed in `hosts`
+   is ignored with a warning rather than failing the step.
+   With `split-heavy: "true"` (`heavy` in `classes` and `heavy-jobs > 1`),
+   each heavy job is assigned greedily to the candidate with the smallest
+   single-job finish `ceil((busy + queued + assigned + 1) / slots) × factor`
+   (a tie goes to `prefer`, then to `hosts`; without `slowdown` and with
+   `fill: prefer`, `prefer`'s free slots fill first). `runs_on_heavy_jobs`
+   and `heavy_runners` list the per-job assignments ordered fastest host
+   first (`(factor, host != prefer, hosts order)`), so callers can place
+   longer critical-path jobs at low indices and let shorter jobs overflow
+   first. `runner` is the host with the most heavy jobs (tie to `prefer`,
+   then `hosts`), and `runs_on_heavy` is `runs_on_heavy_jobs[0]`. When every
+   candidate is full in mode `auto`, `max-backlog` checks
+   `-free + assigned` on every host that received jobs and sends the entire
+   run to GitHub-hosted if any exceeds `max-backlog`. With `split-heavy`
+   empty or `"false"`, or `heavy-jobs` equal to `1`, all heavy jobs go to
+   one host as before.
 7. Fixed modes. A host id: that host even when it is offline, paused, held
    or draining (the jobs wait; a warning says so), as long as its status is
    readable, it lists this repository and it has a slot of every class;
@@ -125,9 +141,10 @@ For valid inputs it applies these rules in order.
    expression) goes to such a
    host even when its heavy slots are full (the pool runs it next), also
    when `classes.heavy.slots` is 0 because an `xl` job borrows them, ahead
-   of `max-backlog`, `slowdown` and `fill`. Its `runs_on_heavy` is that
-   status's `fast.label` (`pool-<host>-heavy-fast`); `runs_on_light` follows
-   rule 9. Anything else keeps the pick of rules 6 and 7: a
+   of `split-heavy`, `max-backlog`, `slowdown` and `fill`. Its `runs_on_heavy`
+   and every entry of `runs_on_heavy_jobs` are that status's `fast.label`
+   (`pool-<host>-heavy-fast`); `runs_on_light` follows rule 9. Anything else
+   keeps the pick of rules 6 and 7: a
    host without `fast` (before the pool supports it, or after a rollback), a
    missing, malformed, not yet begun or ended mark, a read that fails.
    A mark is malformed when `until` is not after `since`, is more than 24
@@ -174,8 +191,9 @@ it, "Re-run all jobs" picks again.
 | `github-heavy`, `github-light` | `ubuntu-latest` | GitHub-hosted `runs-on`: a label or a JSON array of labels |
 | `prefer` | `ubuntu` if listed, otherwise the first of `hosts` | Wins ties and takes the first free slot with `fill: prefer`. See rule 7 for fixed-mode eligibility. |
 | `fill` | `spread` when empty | `spread`: most free slots first; `prefer`: `prefer` first while it has a free slot (rule 6); not used when `slowdown` is set; anything else fails the step |
-| `slowdown` | empty | Empty: `fill` decides (rule 6). `<host>=<factor>[,<host>=<factor>]`: each host from `hosts` at most once, factor a decimal from 1.0 to 10.0 with at most two decimal places, a host not listed is 1.0; `auto` and `pool` pick the smallest finish (rule 6). Usually `vars.POOL_SLOWDOWN`. Anything else fails the step. |
-| `heavy-jobs` | `1` when empty | Main-class jobs this run expects, a positive integer (up to six digits); used only with `slowdown`. Anything else fails the step. |
+| `slowdown` | empty | Empty: `fill` decides (rule 6). `<host>=<factor>[,<host>=<factor>]`: each host a distinct valid host id (not `auto`, `pool` or `github`), factor a decimal from 1.0 to 10.0 with at most two decimal places, a host not listed is 1.0; `auto` and `pool` pick the smallest finish (rule 6). A valid host id not in `hosts` is ignored with a warning. Usually `vars.POOL_SLOWDOWN`. Anything else fails the step. |
+| `heavy-jobs` | `1` when empty | Main-class jobs this run expects, a positive integer (up to six digits); used by `slowdown` and `split-heavy`, and sets the length of `runs_on_heavy_jobs` and `heavy_runners`. Anything else fails the step. |
+| `split-heavy` | empty (`false`) | `true` or `false` (empty is `false`): split `heavy-jobs` across accepting hosts by greedy expected finish (rule 6). Anything else fails the step. |
 | `light-jobs` | `1` | Light jobs this run has, a positive integer (up to six digits; empty is 1); used only by rule 9. Anything else fails the step. |
 | `max-backlog` | empty | An empty input allows unlimited queuing. With a limit of N (up to six decimal digits), `auto` selects GitHub-hosted if more than N jobs would wait, including this run. |
 | `runner-group-id` | none, required for a pool pick | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID selects GitHub-hosted. |
@@ -184,9 +202,12 @@ it, "Re-run all jobs" picks again.
 
 | output | meaning |
 |---|---|
-| `runner` | `win`, `ubuntu`, ... or `github`: the heavy jobs' host when the run uses heavy, else the light jobs' host |
-| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, the fast lane's `"pool-<host>-heavy-fast"` for heavy (rule 8), or the GitHub-hosted value; `runs_on_light` may name another host than `runner` (rule 9) |
+| `runner` | `win`, `ubuntu`, ... or `github`: the heavy jobs' host when the run uses heavy (with `split-heavy` across multiple hosts, the host with the most heavy jobs, tie to `prefer`), else the light jobs' host |
+| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, the fast lane's `"pool-<host>-heavy-fast"` for heavy (rule 8), `runs_on_heavy_jobs[0]` with `split-heavy`, or the GitHub-hosted value; `runs_on_light` may name another host than `runner` (rule 9) |
 | `reason` | one line: why |
+| `runs_on_heavy_jobs` | JSON array of `runs-on` values, length `heavy-jobs`, ordered fastest host first (`(factor, host != prefer, hosts order)`); nested arrays when `github-heavy` is a JSON array |
+| `heavy_runners` | JSON array of host ids (or `"github"`), length `heavy-jobs`, aligned with `runs_on_heavy_jobs` |
+| `heavy_slowdown` | decimal string slowdown factor of `runner` (e.g. `"1.0"`, `"2.2"`); `"1.0"` for `github` or when `slowdown` is unset |
 
 #### Overflow with `slowdown`
 
@@ -226,8 +247,44 @@ With 2 heavy slots on each host and `ubuntu` idle, `ubuntu`'s finish is
 smaller: idle (5.0), 2 busy (6.0), 2 busy and 9 queued (10.0). With 2 busy
 and 16 queued (14.0) it goes to `ubuntu`. The heavy jobs go to the one
 host picked; give them a timeout that fits the slower host, as above, by
-reading the `runner` output. Light jobs can run on another host (rule 9),
-so `runner` does not say where they run. `hosts` must still list both hosts.
+reading `runner` or `heavy_slowdown`. Light jobs can run on another host
+(rule 9), so `runner` does not say where they run. `hosts` must still list
+both hosts.
+
+To let a multi-job run overflow individual heavy jobs instead of moving the
+whole run at once, add `split-heavy: "true"` and index `runs_on_heavy_jobs`
+and `heavy_runners` (putting longer jobs at low indices, which receive the
+fastest host first):
+
+```yaml
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      runs_on_heavy_jobs: ${{ steps.pick.outputs.runs_on_heavy_jobs }}
+      heavy_runners: ${{ steps.pick.outputs.heavy_runners }}
+    steps:
+      - id: pick
+        uses: wanth1997/cicd-workflow/.github/actions/pool-pick@<full commit SHA>
+        with:
+          mode: ${{ vars.POOL_RUNNER }}
+          token: ${{ secrets.POOL_PICK_TOKEN }}
+          status-repo: example-org/pool-status
+          runner-group-id: "42"
+          prefer: win
+          slowdown: ${{ vars.POOL_SLOWDOWN }}   # ubuntu=2.2
+          heavy-jobs: "4"
+          split-heavy: "true"
+  heavy:
+    needs: pick
+    strategy:
+      matrix:
+        slot: [0, 1, 2, 3]
+    runs-on: ${{ fromJSON(needs.pick.outputs.runs_on_heavy_jobs)[matrix.slot] }}
+    timeout-minutes: ${{ fromJSON(needs.pick.outputs.heavy_runners)[matrix.slot] == 'ubuntu' && 90 || 35 }}
+    steps:
+      - run: echo "Running on $RUNNER_NAME"
+```
 
 The step writes the pick line `pool-pick: <mode> picks <runner>: <reason>`
 whole into a notice (a warning for a fallback or a host that is not ready)

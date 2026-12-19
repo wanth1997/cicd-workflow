@@ -12,7 +12,7 @@
 
 ## 目前狀態
 
-本版文件對應 release tag `v0.14.0`。Python Release Candidate 自 `v0.12.0` 起支援略過已驗證的 migration 或 frontend 檢查。`v0.13.0` 的 `pool-pick` 預設讀取 `win,ubuntu`，並支援符合格式的自訂 host id。`v0.14.0` 的 `pool-pick` 新增 `slowdown`／`heavy-jobs`，依預估完成時間溢出到較慢的主機（沒設時與 v0.13.0 相同）。[Workflow 規格索引](README.md#reusable-workflows)與 [pool actions 說明](../README.md#pool-actions)列出各自的輸入、輸出與適用條件。
+本版文件對應 release tag `v0.18.0`。Python Release Candidate 自 `v0.12.0` 起支援略過已驗證的 migration 或 frontend 檢查。`v0.13.0` 的 `pool-pick` 預設讀取 `win,ubuntu`，並支援符合格式的自訂 host id；`v0.14.0` 新增 `slowdown`／`heavy-jobs` 依預估完成時間溢出；`v0.15.0` 新增 fast lane（規則 8）；`v0.16.0`–`v0.17.0` 新增獨立 light 主機選擇（規則 9）與 `light-jobs`；`v0.18.0` 新增 `split-heavy` 逐 job 預期完工拆分與 `runs_on_heavy_jobs`、`heavy_runners`、`heavy_slowdown` 輸出，並將不在 `hosts` 內的合法 `slowdown` 主機降級為 warning（未設 `split-heavy` 時與 `v0.17.0` 行為相同）。[Workflow 規格索引](README.md#reusable-workflows)與 [pool actions 說明](../README.md#pool-actions)列出各自的輸入、輸出與適用條件。
 
 ## 重要決策
 
