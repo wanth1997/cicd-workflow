@@ -1627,10 +1627,8 @@ want_split() {
   [[ "$heavy_slowdown" == "$5" ]] || fail "$1: heavy_slowdown '$heavy_slowdown', want '$5'"
 }
 
-# Malformed split-heavy fails before any lookup.
-for bad in True False yes no 1 0 all 'true '; do
-  # Note: trailing space is trimmed by env(), so test non-whitespace bad values below.
-  if [[ "$bad" == 'true ' ]]; then continue; fi
+# Malformed split-heavy (including whitespace-only and padded values) fails before any lookup.
+for bad in True False yes no 1 0 all 'true ' ' true' 'false ' ' ' '  ' $'\t' $'true\n'; do
   pick POOL_SPLIT_HEAVY="$bad"
   cases=$((cases + 1))
   [[ "$code" == 1 && -z "$got" ]] || fail "split-heavy '$bad' was accepted: exit $code, runner '$got'"
@@ -1810,7 +1808,25 @@ want_split "split full, max-backlog 15 sends whole run to github" github \
   "pool full: 16 job(s) would wait on win, over max-backlog 15 (split 10 heavy: 8 win (finish 5.0), 2 ubuntu (finish 4.4) (slowdown))"
 [[ "$heavy" == '"ubuntu-latest"' && "$light" == '"ubuntu-latest"' ]] || fail "split max-backlog fallback: $(cat "$tmp/out")"
 says "split max-backlog fallback" warning "pool full: 16 job(s) would wait on win, over max-backlog 15"
-# Secondary host (ubuntu) exceeds max-backlog while win does not: whole run falls back.
+# Non-primary host (ubuntu) exceeds max-backlog while primary host (win) stays under it:
+# win (slots=2, busy=2, queued=0 -> free=0, a=2), ubuntu (slots=5, busy=5, queued=3 -> free=-3, a=8),
+# 3 jobs, prefer win, no slowdown -> [win, win, ubuntu] (win waiting=2, ubuntu waiting=4).
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=3'
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=4
+want_split "split full, non-primary host at max-backlog 4 allows [win,win,ubuntu]" win \
+  '["pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","ubuntu"]' \
+  "1.0" \
+  "split 3 heavy: 2 win (finish 2.0), 1 ubuntu (finish 2.0)"
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=3
+want_split "split full, non-primary host over max-backlog 3 sends whole run to github" github \
+  '["ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
+  '["github","github","github"]' \
+  "1.0" \
+  "pool full: 4 job(s) would wait on ubuntu, over max-backlog 3 (split 3 heavy: 2 win (finish 2.0), 1 ubuntu (finish 2.0))"
+# Nested github-heavy array fallback with slowdown when ubuntu exceeds max-backlog.
 # win s=2, busy=2, queued=1 (free=-1, a=3, f=2.0); ubuntu s=2, busy=2, queued=3 (free=-3, a=5, f=1.0); N=3:
 # k=1: ubuntu (3.0 < 4.0, a=6, c=1); k=2: win (4.0 == 4.0 -> prefer win, a=4, c=1); k=3: ubuntu (4.0 < 6.0, a=7, c=2).
 # Result: ubuntu count=2 (waiting=5), win count=1 (waiting=2). max-backlog=4 -> ubuntu (5 > 4) triggers fallback.
@@ -1818,7 +1834,7 @@ var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heav
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=3'
 pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=win=2.0 POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=4 \
   POOL_GITHUB_HEAVY='["ubuntu-24.04", "x"]'
-want_split "split full, secondary host exceeds max-backlog, nested github-heavy array" github \
+want_split "split full, nested github-heavy array fallback on max-backlog" github \
   '[["ubuntu-24.04","x"],["ubuntu-24.04","x"],["ubuntu-24.04","x"]]' \
   '["github","github","github"]' \
   "1.0" \

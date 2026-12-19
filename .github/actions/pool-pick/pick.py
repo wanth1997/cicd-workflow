@@ -223,7 +223,7 @@ def read_inputs():
     heavy_jobs = env("POOL_HEAVY_JOBS") or "1"
     if not re.fullmatch(r"[1-9][0-9]{0,5}", heavy_jobs):
         raise InputError("heavy-jobs must be empty or a positive integer")
-    raw_split = env("POOL_SPLIT_HEAVY")
+    raw_split = os.environ.get("POOL_SPLIT_HEAVY", "")
     if raw_split not in ("", "false", "true"):
         raise InputError("split-heavy must be empty, true or false")
     light_jobs = env("POOL_LIGHT_JOBS") or "1"
