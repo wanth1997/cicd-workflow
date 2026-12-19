@@ -127,6 +127,9 @@ pick() {
   heavy="$(sed -n 's/^runs_on_heavy=//p' "$tmp/out")"
   light="$(sed -n 's/^runs_on_light=//p' "$tmp/out")"
   reason="$(sed -n 's/^reason=//p' "$tmp/out")"
+  heavy_jobs_out="$(sed -n 's/^runs_on_heavy_jobs=//p' "$tmp/out")"
+  heavy_runners="$(sed -n 's/^heavy_runners=//p' "$tmp/out")"
+  heavy_slowdown="$(sed -n 's/^heavy_slowdown=//p' "$tmp/out")"
   calls=0
   if [[ -f "$tmp/urls" ]]; then calls="$(wc -l < "$tmp/urls" | tr -d ' ')"; fi
 }
@@ -778,14 +781,42 @@ wantr "heavy-jobs without slowdown, max-backlog" github "pool full: 2 job(s) wou
 # A malformed slowdown or heavy-jobs fails before anything is read.
 for bad in ubuntu ubuntu= =2 ubuntu=0.5 ubuntu=0.99 ubuntu=10.01 ubuntu=11 ubuntu=2.234 ubuntu=2. ubuntu=.5 \
   ubuntu=1e1 ubuntu=nan ubuntu=-2 ubuntu=+2 'ubuntu=2,' ',ubuntu=2' ubuntu:2 'ubuntu=2;win=1' ubuntu=2.2,ubuntu=3 \
-  mac=2 Ubuntu=2 github=2 'ubuntu=2 2' ubuntu=２; do
+  mac=2,mac=3 mac=0.5 Ubuntu=2 github=2 auto=2 pool=2 'ubuntu=2 2' ubuntu=２; do
   pick POOL_SLOWDOWN="$bad" POOL_HEAVY_JOBS=9
   cases=$((cases + 1))
   [[ "$code" == 1 && -z "$got" ]] || fail "slowdown '$bad' was accepted: exit $code, runner '$got'"
-  grep -qF '::error title=pool-pick::slowdown must be empty or <host>=<factor>[,<host>=<factor>...] with each host one of win, ubuntu' <<<"$out" ||
+  grep -qF '::error title=pool-pick::slowdown must be empty or <host>=<factor>[,<host>=<factor>...] with each host a distinct valid host id (not auto, pool or github)' <<<"$out" ||
     fail "slowdown '$bad': no slowdown error"$'\n'"$out"
   no_lookup "slowdown '$bad'"
 done
+# A valid host id in slowdown that is not in hosts is ignored with a warning (not an error).
+reset
+pick POOL_SLOWDOWN=mac=2 POOL_HEAVY_JOBS=9
+wantr "slowdown unknown host warns and falls back to fill" ubuntu "ubuntu has 2 free heavy slot(s)"
+grep -q '^::warning title=pool-pick::slowdown host mac is not in hosts (win, ubuntu); ignoring$' <<<"$out" ||
+  fail "slowdown unknown host: no warning"$'\n'"$out"
+[[ "$heavy_slowdown" == "1.0" ]] || fail "slowdown unknown host: heavy_slowdown '$heavy_slowdown'"
+pick POOL_HOSTS=win POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4
+wantr "slowdown unknown host on single-host rollback" win "pool full, queued on win (1 job(s) waiting, this run included)"
+grep -q '^::warning title=pool-pick::slowdown host ubuntu is not in hosts (win); ignoring$' <<<"$out" ||
+  fail "slowdown rollback: no warning"$'\n'"$out"
+[[ "$heavy_slowdown" == "1.0" ]] || fail "slowdown rollback: heavy_slowdown '$heavy_slowdown'"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0'
+pick POOL_SLOWDOWN=ubuntu=2.2,mac=3 POOL_HEAVY_JOBS=9 POOL_PREFER=win
+wantr "slowdown mix of known and unknown host" win "win finish 5.0 < ubuntu 11.0 (slowdown)"
+grep -q '^::warning title=pool-pick::slowdown host mac is not in hosts (win, ubuntu); ignoring$' <<<"$out" ||
+  fail "slowdown mix: no warning"$'\n'"$out"
+[[ "$heavy_slowdown" == "1.0" ]] || fail "slowdown mix: heavy_slowdown '$heavy_slowdown'"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=16'
+pick POOL_SLOWDOWN=ubuntu=2.2,mac=3 POOL_HEAVY_JOBS=9 POOL_PREFER=win
+wantr "slowdown mix picks ubuntu" ubuntu "ubuntu finish 11.0 < win 14.0 (slowdown)"
+[[ "$heavy_slowdown" == "2.2" ]] || fail "slowdown mix ubuntu: heavy_slowdown '$heavy_slowdown'"
+pick POOL_SLOWDOWN=mac=2,linux=3
+want "slowdown two unknown hosts warn twice" ubuntu
+grep -q '^::warning title=pool-pick::slowdown host mac is not in hosts (win, ubuntu); ignoring$' <<<"$out" ||
+  fail "slowdown two unknown hosts: no mac warning"$'\n'"$out"
+grep -q '^::warning title=pool-pick::slowdown host linux is not in hosts (win, ubuntu); ignoring$' <<<"$out" ||
+  fail "slowdown two unknown hosts: no linux warning"$'\n'"$out"
 for bad in 0 -1 1.5 nine 01 1234567 ' 9x' ９; do
   pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS="$bad"
   cases=$((cases + 1))
@@ -896,7 +927,7 @@ pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=$'evil/r\n::error::x%'
 want "a head repo with a newline and %" github
 grep -q '^::error' <<<"$out" && fail "a head repo injected a workflow command"
 says "escaped" warning "(evil/r ::error::x%25)"
-[[ "$(grep -c '' "$tmp/out")" == 4 ]] || fail "GITHUB_OUTPUT is not four lines: $(cat "$tmp/out")"
+[[ "$(grep -c '' "$tmp/out")" == 7 ]] || fail "GITHUB_OUTPUT is not seven lines: $(cat "$tmp/out")"
 
 ### Rule 8: the fast lane. The mark fixtures are copies of the format's own
 # examples (README.md), read at a time inside their window (18 Dec 12:00 UTC).
@@ -992,7 +1023,7 @@ import re, sys
 m = re.search(r"pool-pick: (?P<mode>[A-Za-z0-9_-]+) picks (?P<runner>[a-z0-9]+): (?P<reason>.*)", sys.argv[1])
 assert m and m["runner"] == "win" and m["reason"].startswith("fast lane: "), sys.argv[1]
 PY
-[[ "$(grep -c '' "$tmp/out")" == 4 ]] || fail "marked push: GITHUB_OUTPUT is not four lines: $(cat "$tmp/out")"
+[[ "$(grep -c '' "$tmp/out")" == 7 ]] || fail "marked push: GITHUB_OUTPUT is not seven lines: $(cat "$tmp/out")"
 # Without the mark for this run: the pick and its outputs of rules 6 and 7.
 pick GITHUB_REF_NAME=main
 plain "another branch" ubuntu
@@ -1337,7 +1368,7 @@ says "02:26" notice "pool-pick: auto picks win: win has 1 free heavy slot(s) (fi
 grep -qxF "    pool-pick: auto picks win: $reason" "$tmp/summary" || fail "02:26: not in the summary: $(cat "$tmp/summary")"
 grep -q '^pool-pick detail: win .* heavy=5 slots/1 free light=1 slots/-5 free$' <<<"$out" || fail "02:26: win detail"$'\n'"$out"
 grep -q '^pool-pick detail: ubuntu .* heavy=2 slots/2 free light=2 slots/2 free$' <<<"$out" || fail "02:26: ubuntu detail"$'\n'"$out"
-[[ "$(grep -c '' "$tmp/out")" == 4 ]] || fail "02:26: GITHUB_OUTPUT is not four lines: $(cat "$tmp/out")"
+[[ "$(grep -c '' "$tmp/out")" == 7 ]] || fail "02:26: GITHUB_OUTPUT is not seven lines: $(cat "$tmp/out")"
 python3 -I - "$(grep '^::notice title=pool-pick::' <<<"$out" | sed 's/^::notice title=pool-pick:://')" <<'PY' || fail "the light annotation does not match pool_report's PICK_RE"
 import re, sys
 m = re.search(r"pool-pick: (?P<mode>[A-Za-z0-9_-]+) picks (?P<runner>[a-z0-9]+): (?P<reason>.*)", sys.argv[1])
@@ -1587,4 +1618,337 @@ pick "${w26[@]}" POOL_CLASSES=light
 plain "02:26, light only: rule 6 on light" ubuntu
 wantr "02:26, light only: reason" ubuntu "ubuntu has 2 free light slot(s)"
 
-echo "pool-pick: $cases cases passed (rules 1-9, fixtures, token handling, outputs)"
+### split-heavy: greedy expected-finish per-job split across accepting hosts.
+# want_split CASE RUNNER HEAVY_JOBS_JSON HEAVY_RUNNERS_JSON SLOWDOWN REASON
+want_split() {
+  wantr "$1" "$2" "$6"
+  [[ "$heavy_jobs_out" == "$3" ]] || fail "$1: runs_on_heavy_jobs '$heavy_jobs_out', want '$3'"
+  [[ "$heavy_runners" == "$4" ]] || fail "$1: heavy_runners '$heavy_runners', want '$4'"
+  [[ "$heavy_slowdown" == "$5" ]] || fail "$1: heavy_slowdown '$heavy_slowdown', want '$5'"
+}
+
+# Malformed split-heavy fails before any lookup.
+for bad in True False yes no 1 0 all 'true '; do
+  # Note: trailing space is trimmed by env(), so test non-whitespace bad values below.
+  if [[ "$bad" == 'true ' ]]; then continue; fi
+  pick POOL_SPLIT_HEAVY="$bad"
+  cases=$((cases + 1))
+  [[ "$code" == 1 && -z "$got" ]] || fail "split-heavy '$bad' was accepted: exit $code, runner '$got'"
+  grep -qF '::error title=pool-pick::split-heavy must be empty, true or false' <<<"$out" ||
+    fail "split-heavy '$bad': no error"$'\n'"$out"
+  no_lookup "split-heavy '$bad'"
+done
+
+# 10-job split with slowdown: win 5 slots (5 busy, 8 queued -> a=13),
+# ubuntu 2 slots (1 busy -> a=1), ubuntu=2.2 -> 7 win (finish 4.0), 3 ubuntu (finish 4.4).
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+want_split "split 10 heavy: 7 win, 3 ubuntu" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","ubuntu","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 7 win (finish 4.0), 3 ubuntu (finish 4.4) (slowdown)"
+[[ "$heavy" == '"pool-win-heavy"' && "$light" == '"pool-win-light"' ]] || fail "split 10 heavy: runs_on $(cat "$tmp/out")"
+says "split 10 heavy" notice "pool-pick: auto picks win: split 10 heavy: 7 win (finish 4.0), 3 ubuntu (finish 4.4) (slowdown)"
+grep -qxF "    pool-pick: auto picks win: $reason" "$tmp/summary" || fail "split 10 heavy: summary $(cat "$tmp/summary")"
+python3 -I - "$(grep '^::notice title=pool-pick::' <<<"$out" | sed 's/^::notice title=pool-pick:://')" <<'PY' || fail "split annotation does not match PICK_RE"
+import re, sys
+m = re.search(r"pool-pick: (?P<mode>[A-Za-z0-9_-]+) picks (?P<runner>[a-z0-9]+): (?P<reason>.*)", sys.argv[1])
+assert m and m["mode"] == "auto" and m["runner"] == "win" and m["reason"].startswith("split 10 heavy:"), sys.argv[1]
+PY
+# Same state with mode=pool splits identically.
+pick POOL_MODE=pool POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+want_split "split 10 heavy, mode pool" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","ubuntu","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 7 win (finish 4.0), 3 ubuntu (finish 4.4) (slowdown)"
+
+# Exact decimal tie during greedy split (11 * 1.0 == 5 * 2.2) goes to prefer.
+# win: 2 slots, 2 busy + 18 queued (a=20 -> k=1 finish 11.0);
+# ubuntu: 2 slots, 2 busy + 6 queued (a=8 -> k=1 finish 11.0).
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=18'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=6'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3 POOL_PREFER=win
+want_split "split tie to prefer win (2 win, 1 ubuntu)" win \
+  '["pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","ubuntu"]' \
+  "1.0" \
+  "split 3 heavy: 2 win (finish 11.0), 1 ubuntu (finish 11.0) (slowdown)"
+# Flip prefer to ubuntu: ubuntu gets 2, win gets 1. Output array is STILL sorted fastest first (win then ubuntu),
+# while runner is ubuntu (most jobs: 2 > 1), heavy_slowdown is 2.2, and runs_on_heavy is runs_on_heavy_jobs[0] (win).
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3 POOL_PREFER=ubuntu
+want_split "split tie to prefer ubuntu (1 win, 2 ubuntu; sorted fastest first)" ubuntu \
+  '["pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","ubuntu","ubuntu"]' \
+  "2.2" \
+  "split 3 heavy: 1 win (finish 11.0), 2 ubuntu (finish 11.0) (slowdown)"
+[[ "$heavy" == '"pool-win-heavy"' ]] || fail "split fastest first: runs_on_heavy $heavy"
+# Equal job counts (1 win, 1 ubuntu): runner tie goes to prefer.
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=4'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+# win a=6 (k=1: ceil(7/2)=4.0), ubuntu a=0 (k=1: 2.2 -> ubuntu, a=1; k=2: ceil(2/2)*2.2=2.2 -> ubuntu, a=2;
+# wait: with ubuntu busy=1, k=1 -> ubuntu (2.2, a=2), k=2 -> win (4.0 vs 4.4) => 1 win, 1 ubuntu!).
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=2 POOL_PREFER=win
+want_split "split equal count tie: runner is prefer win" win \
+  '["pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","ubuntu"]' \
+  "1.0" \
+  "split 2 heavy: 1 win (finish 4.0), 1 ubuntu (finish 2.2) (slowdown)"
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=2 POOL_PREFER=ubuntu
+want_split "split equal count tie: runner is prefer ubuntu, array still win first" ubuntu \
+  '["pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","ubuntu"]' \
+  "2.2" \
+  "split 2 heavy: 1 win (finish 4.0), 1 ubuntu (finish 2.2) (slowdown)"
+[[ "$heavy" == '"pool-win-heavy"' ]] || fail "split equal count tie: runs_on_heavy $heavy"
+
+# Three hosts sorted fastest first by slowdown factor (win 1.0, ubuntu2 1.5, ubuntu 2.2).
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=4'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1'
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]' 'classes.heavy.busy=1'
+# k=1: win 4.0, ubuntu2 1.5, ubuntu 2.2 -> ubuntu2 (a=2, c=1)
+# k=2: win 4.0, ubuntu2 3.0, ubuntu 2.2 -> ubuntu (a=2, c=1)
+# k=3: win 4.0, ubuntu2 3.0, ubuntu 4.4 -> ubuntu2 (a=3, c=2)
+# k=4: win 4.0, ubuntu2 3.0, ubuntu 4.4 -> ubuntu2 (a=4, c=3)
+# k=5: win 4.0, ubuntu2 4.5, ubuntu 4.4 -> win (a=7, c=1)
+pick POOL_HOSTS=win,ubuntu,ubuntu2 POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2,ubuntu2=1.5 POOL_HEAVY_JOBS=5 POOL_PREFER=win
+want_split "split three hosts sorted fastest first" ubuntu2 \
+  '["pool-win-heavy","pool-ubuntu2-heavy","pool-ubuntu2-heavy","pool-ubuntu2-heavy","pool-ubuntu-heavy"]' \
+  '["win","ubuntu2","ubuntu2","ubuntu2","ubuntu"]' \
+  "1.5" \
+  "split 5 heavy: 1 win (finish 4.0), 3 ubuntu2 (finish 3.0), 1 ubuntu (finish 2.2) (slowdown)"
+rm -f "$tmp/var-ubuntu2.body"
+
+# All jobs land on one host under split-heavy: aligns with single-host reason.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=0'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+want_split "split all on win (slowdown)" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win","win","win","win","win","win","win","win"]' \
+  "1.0" \
+  "win finish 2.0 < ubuntu 11.0 (slowdown)"
+# Without slowdown, all jobs land on one host with room and when pool full (+ max-backlog).
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win
+want_split "split all on win (no slowdown, room)" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win"]' \
+  "1.0" \
+  "win has 5 free heavy slot(s)"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=5'
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win
+want_split "split all on win (no slowdown, pool full)" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win"]' \
+  "1.0" \
+  "pool full, queued on win (3 job(s) waiting, this run included)"
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=2
+want_split "split all on win (no slowdown, max-backlog)" github \
+  '["ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
+  '["github","github","github"]' \
+  "1.0" \
+  "pool full: 3 job(s) would wait on win, over max-backlog 2"
+
+# Split without slowdown: fill=prefer fills prefer's free slots first, then greedy finish.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=4'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_SPLIT_HEAVY=true POOL_FILL=prefer POOL_PREFER=win POOL_HEAVY_JOBS=4
+want_split "split without slowdown, fill prefer" win \
+  '["pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 4 heavy: 2 win (finish 2.0), 2 ubuntu (finish 1.0) (fill prefer)"
+# Split without slowdown, fill=spread (default): tie goes to prefer (ubuntu), then win.
+# k=1..2: ubuntu (finish 1 vs 1 -> prefer ubuntu, a=2), k=3: win (1 vs 2, a=5), k=4: ubuntu (2 vs 2 -> prefer ubuntu, a=3).
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=4
+want_split "split without slowdown, fill spread" ubuntu \
+  '["pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy","pool-win-heavy"]' \
+  '["ubuntu","ubuntu","ubuntu","win"]' \
+  "1.0" \
+  "split 4 heavy: 3 ubuntu (finish 2.0), 1 win (finish 1.0)"
+
+# heavy-jobs=1 with split-heavy=true is equivalent to split-heavy=false.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=4' 'classes.heavy.busy=3'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_PREFER=win POOL_HEAVY_JOBS=1
+cp "$tmp/out" "$tmp/out.nosplit1"
+pick POOL_SPLIT_HEAVY=true POOL_PREFER=win POOL_HEAVY_JOBS=1
+cmp -s "$tmp/out" "$tmp/out.nosplit1" || fail "heavy-jobs=1: split-heavy=true differs from false"$'\n'"$(cat "$tmp/out.nosplit1")"$'\n'"$(cat "$tmp/out")"
+cases=$((cases + 1))
+
+# max-backlog with split-heavy: only when every candidate is full, checking -free + count_h per assigned host.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1'
+# ubuntu has 1 free slot -> max-backlog does not apply even at 0.
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win POOL_MAX_BACKLOG=0
+want "split max-backlog ignored when a candidate has room" win
+# Now both hosts are full: win free=-8 (a=13), ubuntu free=0 (a=2) -> split is 8 win (waiting=16), 2 ubuntu (waiting=2).
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win POOL_MAX_BACKLOG=16
+want_split "split full, max-backlog 16 allows 16 waiting on win" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 8 win (finish 5.0), 2 ubuntu (finish 4.4) (slowdown)"
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win POOL_MAX_BACKLOG=15
+want_split "split full, max-backlog 15 sends whole run to github" github \
+  '["ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
+  '["github","github","github","github","github","github","github","github","github","github"]' \
+  "1.0" \
+  "pool full: 16 job(s) would wait on win, over max-backlog 15 (split 10 heavy: 8 win (finish 5.0), 2 ubuntu (finish 4.4) (slowdown))"
+[[ "$heavy" == '"ubuntu-latest"' && "$light" == '"ubuntu-latest"' ]] || fail "split max-backlog fallback: $(cat "$tmp/out")"
+says "split max-backlog fallback" warning "pool full: 16 job(s) would wait on win, over max-backlog 15"
+# Secondary host (ubuntu) exceeds max-backlog while win does not: whole run falls back.
+# win s=2, busy=2, queued=1 (free=-1, a=3, f=2.0); ubuntu s=2, busy=2, queued=3 (free=-3, a=5, f=1.0); N=3:
+# k=1: ubuntu (3.0 < 4.0, a=6, c=1); k=2: win (4.0 == 4.0 -> prefer win, a=4, c=1); k=3: ubuntu (4.0 < 6.0, a=7, c=2).
+# Result: ubuntu count=2 (waiting=5), win count=1 (waiting=2). max-backlog=4 -> ubuntu (5 > 4) triggers fallback.
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=3'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=win=2.0 POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=4 \
+  POOL_GITHUB_HEAVY='["ubuntu-24.04", "x"]'
+want_split "split full, secondary host exceeds max-backlog, nested github-heavy array" github \
+  '[["ubuntu-24.04","x"],["ubuntu-24.04","x"],["ubuntu-24.04","x"]]' \
+  '["github","github","github"]' \
+  "1.0" \
+  "pool full: 5 job(s) would wait on ubuntu, over max-backlog 4 (split 3 heavy: 2 ubuntu (finish 4.0), 1 win (finish 4.0) (slowdown))"
+# mode=pool ignores max-backlog under split-heavy.
+pick POOL_MODE=pool POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=win=2.0 POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=0
+want "split full, mode pool ignores max-backlog" ubuntu
+
+# Fast lane takes precedence over split-heavy: all N jobs get the fast label.
+fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
+fast_reset
+pick "${marked[@]}" POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win
+want_split "split-heavy: fast lane gives all 4 jobs the fast label" win \
+  '["pool-win-heavy-fast","pool-win-heavy-fast","pool-win-heavy-fast","pool-win-heavy-fast"]' \
+  '["win","win","win","win"]' \
+  "1.0" \
+  "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (heavy slots full, it takes the next free one)"
+[[ "$heavy" == '"pool-win-heavy-fast"' && "$light" == '"pool-win-light"' ]] || fail "split fast lane: $(cat "$tmp/out")"
+# Unmarked branch with same status splits across win and ubuntu (win has 5 slots, 5 busy, 3 queued -> a=8; ubuntu 2 slots, 0 busy -> a=0).
+# k=1: win ceil(9/5)=2.0, ubuntu 2.2 -> win (a=9, c=1)
+# k=2: win ceil(10/5)=2.0, ubuntu 2.2 -> win (a=10, c=2)
+# k=3: win ceil(11/5)=3.0, ubuntu 2.2 -> ubuntu (a=1, c=1)
+# k=4: win 3.0, ubuntu ceil(2/2)*2.2=2.2 -> ubuntu (a=2, c=2)
+pick GITHUB_REF_NAME=main POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win
+want_split "split-heavy: unmarked branch splits normally" win \
+  '["pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 4 heavy: 2 win (finish 2.0), 2 ubuntu (finish 2.2) (slowdown)"
+# xl borrowing all heavy slots on win: marked branch still takes fast lane for all N jobs.
+var win status-valid-win-fast.json 10 "${lent[@]}"
+pick "${marked[@]}" POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3 POOL_PREFER=win
+want_split "split-heavy: xl lent all win slots + fast lane" win \
+  '["pool-win-heavy-fast","pool-win-heavy-fast","pool-win-heavy-fast"]' \
+  '["win","win","win"]' \
+  "1.0" \
+  "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (heavy slots full, it takes the next free one)"
+# xl borrowing all heavy slots on win, unmarked: win excluded by rule 5, all jobs go to ubuntu.
+pick GITHUB_REF_NAME=main POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3 POOL_PREFER=win
+want_split "split-heavy: xl lent all win slots, unmarked goes to ubuntu" ubuntu \
+  '["pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["ubuntu","ubuntu","ubuntu"]' \
+  "2.2" \
+  "ubuntu finish 4.4 (slowdown)"
+fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
+
+# xl reduces win heavy slots to 1 (1 busy): jobs overflow to ubuntu quickly.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=1' 'classes.heavy.busy=1'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+# k=1: win ceil(2/1)=2.0, ubuntu 2.2 -> win (a=2, c=1)
+# k=2: win ceil(3/1)=3.0, ubuntu 2.2 -> ubuntu (a=1, c=1)
+# k=3: win 3.0, ubuntu 2.2 -> ubuntu (a=2, c=2)
+# k=4: win 3.0, ubuntu 4.4 -> win (a=3, c=2)
+# k=5: win 4.0, ubuntu 4.4 -> win (a=4, c=3)
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=5 POOL_PREFER=win
+want_split "split-heavy: xl leaves win with 1 slot" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 5 heavy: 3 win (finish 4.0), 2 ubuntu (finish 2.2) (slowdown)"
+
+# Guard/paused host excluded; fixed modes, light-only and rule 9 interact cleanly.
+reset
+var win status-valid-win-paused.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=0'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3 POOL_PREFER=win
+want_split "split-heavy: paused win excluded, all go to ubuntu" ubuntu \
+  '["pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["ubuntu","ubuntu","ubuntu"]' \
+  "2.2" \
+  "ubuntu finish 4.4 (slowdown)"
+reset
+pick POOL_MODE=win POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3
+want_split "split-heavy: fixed mode win does not split" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win"]' \
+  "1.0" \
+  "pinned to win (0 free heavy slot(s))"
+pick POOL_MODE=ubuntu POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=2
+want_split "split-heavy: fixed mode ubuntu does not split" ubuntu \
+  '["pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["ubuntu","ubuntu"]' \
+  "2.2" \
+  "pinned to ubuntu (2 free heavy slot(s))"
+pick POOL_MODE=github POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=2
+want_split "split-heavy: mode github does not split" github \
+  '["ubuntu-latest","ubuntu-latest"]' \
+  '["github","github"]' \
+  "1.0" \
+  "mode github, no lookup"
+pick POOL_CLASSES=light POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3
+want "split-heavy: light-only workflow does not split" win
+# Rule 9 still moves light off runner when heavy is split.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8' \
+  'classes.light.busy=1' 'classes.light.queued=2'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1' 'classes.light.busy=0'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+want_split "split-heavy with rule 9 light move" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","ubuntu","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 7 win (finish 4.0), 3 ubuntu (finish 4.4) (slowdown); light on ubuntu: it has 2 free light slot(s), win none"
+[[ "$light" == '"pool-ubuntu-light"' ]] || fail "split-heavy with rule 9: runs_on_light $light"
+
+# Empty/absent split-heavy and split-heavy=false produce byte-identical v0.17.0 outputs
+# (runner, runs_on_heavy, runs_on_light, reason) and identical full GITHUB_OUTPUT.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1'
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+cp "$tmp/out" "$tmp/out.absent"
+printf '%s\n' "$out" > "$tmp/stdout.absent"
+head -n 4 "$tmp/out.absent" > "$tmp/v017.absent"
+pick POOL_SPLIT_HEAVY= POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+cmp -s "$tmp/out" "$tmp/out.absent" || fail "split-heavy empty differs from absent"
+pick POOL_SPLIT_HEAVY=false POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+cmp -s "$tmp/out" "$tmp/out.absent" || fail "split-heavy=false differs from absent"
+diff -u "$tmp/stdout.absent" <(printf '%s\n' "$out") || fail "split-heavy=false stdout differs from absent"
+diff -u "$tmp/v017.absent" <(printf '%s\n' \
+  'runner=win' \
+  'runs_on_heavy="pool-win-heavy"' \
+  'runs_on_light="pool-win-light"' \
+  'reason=win finish 5.0 < ubuntu 13.2 (slowdown)') || fail "split-heavy absent v0.17.0 outputs mismatch"
+[[ "$heavy_jobs_out" == '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy"]' ]] ||
+  fail "split-heavy absent runs_on_heavy_jobs: $heavy_jobs_out"
+[[ "$heavy_runners" == '["win","win","win","win","win","win","win","win","win","win"]' ]] ||
+  fail "split-heavy absent heavy_runners: $heavy_runners"
+[[ "$heavy_slowdown" == "1.0" ]] || fail "split-heavy absent heavy_slowdown: $heavy_slowdown"
+cases=$((cases + 3))
+
+echo "pool-pick: $cases cases passed (rules 1-9, split-heavy, fixtures, token handling, outputs)"

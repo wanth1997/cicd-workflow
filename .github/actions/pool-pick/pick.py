@@ -31,7 +31,19 @@ Rules, in order:
    With slowdown set, fill is not used: each candidate's finish is
    ceil((busy + queued + heavy-jobs) / slots) x its factor (main class), the
    smallest finish takes the run (a tie goes to `prefer`), and max-backlog
-   applies as before when every candidate is full, to the host picked.
+   applies as before when every candidate is full, to the host picked. A
+   valid host id in slowdown that is not in hosts is ignored with a warning.
+   With split-heavy true (heavy in classes, heavy-jobs > 1), each heavy job
+   is assigned greedily to the candidate with the smallest single-job finish
+   ceil((busy + queued + assigned + 1) / slots) x factor (a tie goes to
+   `prefer`; without slowdown and with fill prefer, `prefer`'s free slots
+   fill first). Outputs runs_on_heavy_jobs and heavy_runners list the
+   per-job assignments ordered fastest host first (factor, prefer, hosts);
+   runner is the host with the most heavy jobs (tie to prefer, then hosts),
+   and runs_on_heavy is runs_on_heavy_jobs[0]. When every candidate is full
+   in mode auto, max-backlog checks waiting = -free + assigned on each host
+   that received jobs, falling back the whole run to GitHub-hosted if any
+   exceeds max-backlog.
 7. pool, or a host id: fixed. A stale or not accepting host is still
    picked (the jobs wait) as long as its status is readable, it lists this
    repository and it has the slots; pool picks among the accepting hosts
@@ -41,8 +53,9 @@ Rules, in order:
    (0 heavy slots: an xl job borrows them), and has a valid `fast`, the
    variable POOL_FAST_LANE of the status repo is read (pool/docs/status.md
    "Fast lane"). A run whose repository and branch are the mark's goes to
-   such a host, also when its heavy slots are full, and runs_on_heavy is
-   that status's `fast.label`; light follows rule 9. A missing,
+   such a host, also when its heavy slots are full, ahead of split-heavy,
+   max-backlog, slowdown and fill: every heavy job gets that status's
+   `fast.label`; light follows rule 9. A missing,
    unreadable, malformed, not yet begun or ended mark, or a failed read, is
    no mark: the pick of rules 6 and 7, unchanged.
 9. Light host: a run that uses heavy and light, with heavy on a pool host
@@ -155,22 +168,31 @@ def runs_on_value(text, name):
 
 
 def read_slowdown(text, hosts):
-    """slowdown: '' -> None, else {host: Decimal factor} for every host (1 when not listed)."""
+    """slowdown: '' -> (None, []), else ({host: Decimal factor} or None, [warning, ...])."""
     if not text:
-        return None
-    usage = ("slowdown must be empty or <host>=<factor>[,<host>=<factor>...] with each host one of "
-             f"{', '.join(hosts)} at most once and each factor a decimal from 1.0 to 10.0 "
-             "(at most two decimal places)")
+        return None, []
+    usage = ("slowdown must be empty or <host>=<factor>[,<host>=<factor>...] with each host a "
+             "distinct valid host id (not auto, pool or github) and each factor a decimal from "
+             "1.0 to 10.0 (at most two decimal places)")
+    seen = set()
     factors = {}
+    warnings = []
     for item in text.split(","):
         host, sep, factor = (part.strip() for part in item.partition("="))
-        if not sep or host not in hosts or host in factors or not FACTOR_RE.match(factor):
+        if (not sep or not HOST_RE.match(host) or host in RESERVED_IDS
+                or host in seen or not FACTOR_RE.match(factor)):
             raise InputError(usage)
         value = decimal.Decimal(factor)
         if not SLOWDOWN_MIN <= value <= SLOWDOWN_MAX:
             raise InputError(usage)
-        factors[host] = value
-    return {h: factors.get(h, decimal.Decimal("1.0")) for h in hosts}
+        seen.add(host)
+        if host not in hosts:
+            warnings.append(f"slowdown host {host} is not in hosts ({', '.join(hosts)}); ignoring")
+        else:
+            factors[host] = value
+    if not factors:
+        return None, warnings
+    return {h: factors.get(h, decimal.Decimal("1.0")) for h in hosts}, warnings
 
 
 def read_inputs():
@@ -197,10 +219,13 @@ def read_inputs():
     max_backlog = env("POOL_MAX_BACKLOG")
     if max_backlog and not re.fullmatch(r"[0-9]{1,6}", max_backlog):
         raise InputError("max-backlog must be empty or a non-negative integer")
-    slowdown = read_slowdown(env("POOL_SLOWDOWN"), hosts)
+    slowdown, warnings = read_slowdown(env("POOL_SLOWDOWN"), hosts)
     heavy_jobs = env("POOL_HEAVY_JOBS") or "1"
     if not re.fullmatch(r"[1-9][0-9]{0,5}", heavy_jobs):
         raise InputError("heavy-jobs must be empty or a positive integer")
+    raw_split = env("POOL_SPLIT_HEAVY")
+    if raw_split not in ("", "false", "true"):
+        raise InputError("split-heavy must be empty, true or false")
     light_jobs = env("POOL_LIGHT_JOBS") or "1"
     if not re.fullmatch(r"[1-9][0-9]{0,5}", light_jobs):
         raise InputError("light-jobs must be empty or a positive integer")
@@ -220,7 +245,9 @@ def read_inputs():
         "fill": fill,
         "max_backlog": int(max_backlog) if max_backlog else None,
         "slowdown": slowdown,
+        "warnings": warnings,
         "heavy_jobs": int(heavy_jobs),
+        "split_heavy": raw_split == "true",
         "light_jobs": int(light_jobs),
         "group": group,
         "status_repo": status_repo,
@@ -577,22 +604,90 @@ def finish(h, cfg):
     return rounds * cfg["slowdown"][h["host"]]
 
 
-def choose_slowdown(cands, cfg, honour_backlog):
-    """Rule 6 with slowdown: the smallest finish; max-backlog when every candidate is full."""
-    main = cfg["main"]
+def slowdown_reason(cands, cfg):
     ranked = order(cands, lambda h: finish(h, cfg), cfg)
-    best = ranked[0]
-    parts = [f"{best['host']} finish {show(finish(best, cfg))}"]
+    parts = [f"{ranked[0]['host']} finish {show(finish(ranked[0], cfg))}"]
     for prev, h in zip(ranked, ranked[1:]):
         sign = "=" if finish(h, cfg) == finish(prev, cfg) else "<"
         parts.append(f"{sign} {h['host']} {show(finish(h, cfg))}")
-    reason = " ".join(parts) + " (slowdown)"
+    return ranked[0], " ".join(parts) + " (slowdown)"
+
+
+def choose_slowdown(cands, cfg, honour_backlog):
+    """Rule 6 with slowdown: the smallest finish; max-backlog when every candidate is full."""
+    main = cfg["main"]
+    best, reason = slowdown_reason(cands, cfg)
     if all(h["free"][main] <= 0 for h in cands):
         waiting = -best["free"][main] + 1   # jobs waiting for a slot there, this run included
         if honour_backlog and cfg["max_backlog"] is not None and waiting > cfg["max_backlog"]:
             return None, (f"pool full: {waiting} job(s) would wait on {best['host']}, "
                           f"over max-backlog {cfg['max_backlog']} ({reason})")
     return best, reason
+
+
+def choose_split(cands, cfg, honour_backlog):
+    """Rule 6 with split-heavy: greedy expected-finish assignment per heavy job.
+    -> (primary_host, heavy_runners, reason) or (None, None, reason) on backlog fallback."""
+    main = "heavy"
+    rank = {name: i for i, name in enumerate(cfg["hosts"])}
+    factors = (cfg["slowdown"] if cfg["slowdown"] is not None
+               else {h["host"]: decimal.Decimal("1.0") for h in cands})
+    slots = {h["host"]: h["slots"][main] for h in cands}
+    ahead = {h["host"]: max(0, h["slots"][main] - h["free"][main]) for h in cands}
+    counts = {h["host"]: 0 for h in cands}
+    prefer_host = next((h for h in cands if h["host"] == cfg["prefer"]), None)
+
+    for _ in range(cfg["heavy_jobs"]):
+        if (cfg["slowdown"] is None and cfg["fill"] == "prefer"
+                and prefer_host is not None and ahead[prefer_host["host"]] < slots[prefer_host["host"]]):
+            picked = prefer_host
+        else:
+            picked = order(
+                cands,
+                lambda h: -(-(ahead[h["host"]] + 1) // slots[h["host"]]) * factors[h["host"]],
+                cfg,
+            )[0]
+        ahead[picked["host"]] += 1
+        counts[picked["host"]] += 1
+
+    used = [h for h in cands if counts[h["host"]] > 0]
+    used_ordered = sorted(used, key=lambda h: (factors[h["host"]], h["host"] != cfg["prefer"], rank[h["host"]]))
+    primary = order(used, lambda h: -counts[h["host"]], cfg)[0]
+    heavy_runners = [h["host"] for h in used_ordered for _ in range(counts[h["host"]])]
+
+    if len(used_ordered) == 1:
+        best = used_ordered[0]
+        if cfg["slowdown"] is not None:
+            _, reason = slowdown_reason(cands, cfg)
+        elif best["free"][main] > 0:
+            suffix = " (fill prefer)" if (cfg["fill"] == "prefer" and best["host"] == cfg["prefer"]) else ""
+            reason = f"{best['host']} has {best['free'][main]} free {main} slot(s){suffix}"
+        else:
+            waiting = -best["free"][main] + counts[best["host"]]
+            reason = f"pool full, queued on {best['host']} ({waiting} job(s) waiting, this run included)"
+    else:
+        parts = []
+        for h in used_ordered:
+            name = h["host"]
+            fin = -(-ahead[name] // slots[name]) * factors[name]
+            parts.append(f"{counts[name]} {name} (finish {show(fin)})")
+        suffix = (" (slowdown)" if cfg["slowdown"] is not None
+                  else " (fill prefer)" if cfg["fill"] == "prefer" else "")
+        reason = f"split {cfg['heavy_jobs']} heavy: {', '.join(parts)}{suffix}"
+
+    if all(h["free"][main] <= 0 for h in cands):
+        if honour_backlog and cfg["max_backlog"] is not None:
+            over = [h for h in used_ordered if -h["free"][main] + counts[h["host"]] > cfg["max_backlog"]]
+            if over:
+                worst = max(over, key=lambda h: -h["free"][main] + counts[h["host"]])
+                waiting = -worst["free"][main] + counts[worst["host"]]
+                if len(used_ordered) == 1 and cfg["slowdown"] is None:
+                    return None, None, (f"pool full: {waiting} job(s) would wait on {worst['host']}, "
+                                        f"over max-backlog {cfg['max_backlog']}")
+                return None, None, (f"pool full: {waiting} job(s) would wait on {worst['host']}, "
+                                    f"over max-backlog {cfg['max_backlog']} ({reason})")
+
+    return primary, heavy_runners, reason
 
 
 def choose(cands, cfg, honour_backlog):
@@ -617,31 +712,36 @@ def choose(cands, cfg, honour_backlog):
 
 
 def decide(cfg, hosts):
-    """-> (runner, reason, warn) from readable host states."""
+    """-> (runner, reason, warn, split_runners) from readable host states."""
     mode = cfg["mode"]
     if mode in cfg["hosts"]:
         h = hosts[0]
         if not eligible(h, cfg):
-            return "github", f"pinned host {describe([h], cfg)}", True
+            return "github", f"pinned host {describe([h], cfg)}", True, None
         problems = host_problems(h, cfg)
         if problems:
-            return h["host"], f"pinned to {h['host']}, {', '.join(problems)}: the jobs wait for it", True
-        return h["host"], f"pinned to {h['host']} ({h['free'][cfg['main']]} free {cfg['main']} slot(s))", False
+            return h["host"], f"pinned to {h['host']}, {', '.join(problems)}: the jobs wait for it", True, None
+        return h["host"], f"pinned to {h['host']} ({h['free'][cfg['main']]} free {cfg['main']} slot(s))", False, None
     cands = [h for h in hosts if eligible(h, cfg) and h["fresh"] and h["state"] == "accepting"]
     if cands:
+        if cfg["split_heavy"] and "heavy" in cfg["classes"] and cfg["heavy_jobs"] > 1:
+            best, split_runners, reason = choose_split(cands, cfg, honour_backlog=(mode == "auto"))
+            if best is None:
+                return "github", reason, True, None
+            return best["host"], reason, False, split_runners
         best, reason = choose(cands, cfg, honour_backlog=(mode == "auto"))
         if best is None:
-            return "github", reason, True
-        return best["host"], reason, False
+            return "github", reason, True, None
+        return best["host"], reason, False, None
     if mode == "auto":
-        return "github", f"no pool host can take the run: {describe(hosts, cfg)}", True
+        return "github", f"no pool host can take the run: {describe(hosts, cfg)}", True, None
     # mode pool, nothing accepting: prefer when it can run the jobs, else the first that can.
     usable = [h for h in hosts if eligible(h, cfg)]
     if not usable:
-        return "github", f"no pool host serves the run: {describe(hosts, cfg)}", True
+        return "github", f"no pool host serves the run: {describe(hosts, cfg)}", True, None
     best = order(usable, lambda h: 0, cfg)[0]
     return best["host"], (f"no pool host is accepting ({describe(hosts, cfg)}): "
-                          f"waits on {best['host']}"), True
+                          f"waits on {best['host']}"), True, None
 
 
 # --- rule 9 ----------------------------------------------------------------
@@ -683,24 +783,26 @@ def light_host(cfg, hosts, heavy):
 
 
 def pick(cfg):
-    """-> (runner, reason, warn, details, lane, light): lane is the fast lane's (label, note)
-    or None; light is the light jobs' host id when rule 9 moves them off runner, else None."""
+    """-> (runner, reason, warn, details, lane, light, split_runners): lane is the
+    fast lane's (label, note) or None; light is the light jobs' host id when rule 9
+    moves them off runner, else None; split_runners is the per-job heavy host list
+    when split-heavy runs, else None."""
     why = untrusted_reason(cfg)
     if why:
-        return "github", why, True, [], None, None
+        return "github", why, True, [], None, None, None
     if cfg["mode"] == "github":
-        return "github", "mode github, no lookup", False, [], None, None
+        return "github", "mode github, no lookup", False, [], None, None, None
     group = cfg["group"]
     if not group:
-        return "github", "runner-group-id is empty: the runner group cannot be checked", True, [], None, None
+        return "github", "runner-group-id is empty: the runner group cannot be checked", True, [], None, None, None
     if not re.fullmatch(r"[1-9][0-9]{0,12}", group):
         return "github", (f"runner-group-id ({one_line(group, 40)}) is not a positive integer: "
-                          "the runner group cannot be checked"), True, [], None, None
+                          "the runner group cannot be checked"), True, [], None, None, None
     token = os.environ.get("POOL_PICK_TOKEN", "")
     if not token.strip():
-        return "github", "status unreadable: the token is empty (the secret is not set or not shared with this run)", True, [], None, None
+        return "github", "status unreadable: the token is empty (the secret is not set or not shared with this run)", True, [], None, None, None
     if re.search(r"[\r\n]", token):
-        return "github", "status unreadable: the token has a line break", True, [], None, None
+        return "github", "status unreadable: the token has a line break", True, [], None, None, None
     client = Client(token.strip())
     try:
         return read_and_decide(client, cfg)
@@ -715,19 +817,19 @@ def read_and_decide(client, cfg):
         try:
             hosts.append(read_host(client, cfg, name))
         except Unreadable as exc:
-            return "github", f"status unreadable: {exc}", True, hosts, None, None
+            return "github", f"status unreadable: {exc}", True, hosts, None, None, None
     try:
         prod = production_reason(client, cfg)
     except Unreadable as exc:
-        return "github", str(exc), True, hosts, None, None
+        return "github", str(exc), True, hosts, None, None, None
     if prod:
-        return "github", prod, True, hosts, None, None
-    runner, reason, warn = decide(cfg, hosts)
+        return "github", prod, True, hosts, None, None, None
+    runner, reason, warn, split_runners = decide(cfg, hosts)
     best, label, note = fast_lane(client, cfg, hosts)
     if best is not None:
         free = best["free"]["heavy"]
         room = f"{free} free heavy slot(s)" if free > 0 else "heavy slots full, it takes the next free one"
-        runner, warn, lane = best["host"], False, (label, note)
+        runner, warn, lane, split_runners = best["host"], False, (label, note), None
         reason = f"fast lane: {run_branch()} is marked, {best['host']} takes its heavy jobs on {label} ({room})"
     else:
         lane = None if note is None else (None, note)
@@ -736,7 +838,7 @@ def read_and_decide(client, cfg):
         light, why = light_host(cfg, hosts, next(h for h in hosts if h["host"] == runner))
         if light is not None:
             reason = f"{reason}; {why}"
-    return runner, reason, warn, hosts, lane, light
+    return runner, reason, warn, hosts, lane, light, split_runners
 
 
 # --- output ----------------------------------------------------------------
@@ -772,21 +874,39 @@ def main():
     except InputError as exc:
         print(f"::error title=pool-pick::{escape_data(one_line(exc))}")
         return 1
-    runner, reason, warn, hosts, lane, light_on = pick(cfg)
+    for warning in cfg["warnings"]:
+        print(f"::warning title=pool-pick::{escape_data(one_line(warning))}")
+    runner, reason, warn, hosts, lane, light_on, split_runners = pick(cfg)
     reason = one_line(reason, 900)
+    n_heavy = cfg["heavy_jobs"]
     if runner == "github":
         heavy, light = cfg["github"]["heavy"], cfg["github"]["light"]
+        heavy_jobs_list = [json.loads(heavy)] * n_heavy
+        heavy_runners_list = ["github"] * n_heavy
+        heavy_slowdown = "1.0"
     else:
-        heavy, light = json.dumps(f"pool-{runner}-heavy"), json.dumps(f"pool-{light_on or runner}-light")
+        light = json.dumps(f"pool-{light_on or runner}-light")
         if lane and lane[0]:
-            heavy = json.dumps(lane[0])
+            heavy_jobs_list = [lane[0]] * n_heavy
+            heavy_runners_list = [runner] * n_heavy
+        elif split_runners is not None:
+            heavy_runners_list = split_runners
+            heavy_jobs_list = [f"pool-{h}-heavy" for h in split_runners]
+        else:
+            heavy_runners_list = [runner] * n_heavy
+            heavy_jobs_list = [f"pool-{runner}-heavy"] * n_heavy
+        heavy = json.dumps(heavy_jobs_list[0], separators=(",", ":"))
+        heavy_slowdown = show(cfg["slowdown"][runner]) if cfg["slowdown"] is not None else "1.0"
+    heavy_jobs_json = json.dumps(heavy_jobs_list, separators=(",", ":"))
+    heavy_runners_json = json.dumps(heavy_runners_list, separators=(",", ":"))
     line = f"pool-pick: {cfg['mode']} picks {runner}: {reason}"
     details = [detail_line(h) for h in hosts] + ([lane_line(lane)] if lane else [])
     for text in details:
         print(text)
     print(f"::{'warning' if warn else 'notice'} title=pool-pick::{escape_data(line)}")
     append("GITHUB_OUTPUT", f"runner={runner}\nruns_on_heavy={heavy}\nruns_on_light={light}\n"
-                            f"reason={reason}\n")
+                            f"reason={reason}\nruns_on_heavy_jobs={heavy_jobs_json}\n"
+                            f"heavy_runners={heavy_runners_json}\nheavy_slowdown={heavy_slowdown}\n")
     summary = [line] + details
     append("GITHUB_STEP_SUMMARY", "".join(f"    {s}\n" for s in summary) + "\n")
     print(f"runner={runner}\nruns_on_heavy={heavy}\nruns_on_light={light}")
