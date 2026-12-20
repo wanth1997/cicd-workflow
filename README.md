@@ -111,14 +111,7 @@ For valid inputs it applies these rules in order.
    each heavy job is assigned greedily to the candidate with the smallest
    single-job finish `ceil((busy + queued + assigned + 1) / slots) × factor`
    (a tie goes to `prefer`, then to `hosts`; without `slowdown` and with
-   `fill: prefer`, `prefer`'s free slots fill first). When `prefer` is a
-   candidate (fresh, `accepting`, serves the repository, and has slots for
-   every requested class), optional positive-integer caps bound overflow off
-   `prefer`: `max-overflow-per-run` limits how many heavy jobs in one run
-   may go to non-`prefer` hosts, and `max-overflow-ahead` skips a
-   non-`prefer` host once its virtual queue (`busy + queued + assigned`)
-   reaches the limit, keeping remaining jobs on `prefer`. Both caps are
-   disabled when `prefer` is unavailable. `runs_on_heavy_jobs`
+   `fill: prefer`, `prefer`'s free slots fill first). `runs_on_heavy_jobs`
    and `heavy_runners` list the per-job assignments ordered fastest host
    first (`(factor, host != prefer, hosts order)`), so callers can place
    longer critical-path jobs at low indices and let shorter jobs overflow
@@ -129,6 +122,20 @@ For valid inputs it applies these rules in order.
    run to GitHub-hosted if any exceeds `max-backlog`. With `split-heavy`
    empty or `"false"`, or `heavy-jobs` equal to `1`, all heavy jobs go to
    one host as before.
+   In `auto` and `pool` heavy picks (`heavy` in `classes`) when `prefer` is
+   a candidate (fresh, `accepting`, serves the repository, and has slots for
+   every requested class), optional non-negative integers (`0` allowed,
+   empty unlimited) bound overflow off `prefer` for both `split-heavy` and
+   whole-run or single-job selection: `max-overflow-per-run` caps how many
+   heavy jobs in one run may go to non-`prefer` hosts (`0` keeps all heavy
+   jobs on `prefer`), and `max-overflow-ahead` caps how many queued heavy
+   jobs may be waiting ahead on a non-`prefer` host before placement
+   (`max(0, busy + queued + assigned − slots) ≤ N`; running jobs occupying
+   slots do not count). Under `split-heavy`, remaining jobs stay on
+   `prefer`; for an indivisible whole-run or single-job pick, non-`prefer`
+   hosts that cannot take the run within both limits are excluded and the
+   run stays on `prefer` if none qualify. Both caps are disabled when
+   `prefer` is unavailable.
 7. Fixed modes. A host id: that host even when it is offline, paused, held
    or draining (the jobs wait; a warning says so), as long as its status is
    readable, it lists this repository and it has a slot of every class;
@@ -201,8 +208,8 @@ it, "Re-run all jobs" picks again.
 | `slowdown` | empty | Empty: `fill` decides (rule 6). `<host>=<factor>[,<host>=<factor>]`: each host a distinct valid host id (not `auto`, `pool` or `github`), factor a decimal from 1.0 to 10.0 with at most two decimal places, a host not listed is 1.0; `auto` and `pool` pick the smallest finish (rule 6). A valid host id not in `hosts` is ignored with a warning. Usually `vars.POOL_SLOWDOWN`. Anything else fails the step. |
 | `heavy-jobs` | `1` when empty | Main-class jobs this run expects, a positive integer (up to six digits); used by `slowdown` and `split-heavy`, and sets the length of `runs_on_heavy_jobs` and `heavy_runners`. Anything else fails the step. |
 | `split-heavy` | empty (`false`) | `true` or `false` (empty is `false`): split `heavy-jobs` across accepting hosts by greedy expected finish (rule 6). Anything else fails the step. |
-| `max-overflow-per-run` | empty | Empty: unlimited. Positive integer (up to six digits): with `split-heavy: "true"` and `prefer` available, caps how many heavy jobs in one run may overflow to non-`prefer` hosts (rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
-| `max-overflow-ahead` | empty | Empty: unlimited. Positive integer (up to six digits): with `split-heavy: "true"` and `prefer` available, skips a non-`prefer` host once its virtual queue (`busy + queued + assigned`) reaches this limit (rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
+| `max-overflow-per-run` | empty | Empty: unlimited. Non-negative integer (up to six digits): in `auto` or `pool` heavy picks when `prefer` is available, caps how many heavy jobs in one run may overflow to non-`prefer` hosts (`0` keeps all heavy jobs on `prefer`; indivisible runs stay on `prefer` when `heavy-jobs` exceeds the limit; rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
+| `max-overflow-ahead` | empty | Empty: unlimited. Non-negative integer (up to six digits): in `auto` or `pool` heavy picks when `prefer` is available, caps how many queued heavy jobs may be waiting ahead on a non-`prefer` host before placement (`max(0, busy + queued + assigned − slots) ≤ N`; running jobs occupying slots do not count; rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
 | `light-jobs` | `1` | Light jobs this run has, a positive integer (up to six digits; empty is 1); used only by rule 9. Anything else fails the step. |
 | `max-backlog` | empty | An empty input allows unlimited queuing. With a limit of N (up to six decimal digits), `auto` selects GitHub-hosted if more than N jobs would wait, including this run. |
 | `runner-group-id` | none, required for a pool pick | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID selects GitHub-hosted. |

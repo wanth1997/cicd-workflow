@@ -53,11 +53,11 @@ inputs:
     required: false
     default: ""
   max-overflow-per-run:
-    description: "Empty: unlimited. Positive integer: with split-heavy true and prefer available (fresh, accepting, listed, slots > 0), at most this many heavy jobs per run overflow to non-prefer hosts. Disabled when prefer is unavailable."
+    description: "Empty: unlimited. Non-negative integer: in auto or pool when prefer is available (fresh, accepting, listed, slots > 0), caps how many heavy jobs in one run may overflow to non-prefer hosts (0 keeps all heavy jobs on prefer; indivisible runs stay on prefer when heavy-jobs exceeds the limit). Disabled when prefer is unavailable."
     required: false
     default: ""
   max-overflow-ahead:
-    description: "Empty: unlimited. Positive integer: with split-heavy true and prefer available, skip a non-prefer host once its virtual queue (busy + queued + assigned) reaches this limit, keeping remaining jobs on prefer. Disabled when prefer is unavailable."
+    description: "Empty: unlimited. Non-negative integer: in auto or pool when prefer is available, caps how many queued heavy jobs may be waiting ahead on a non-prefer host (max(0, busy + queued + assigned - slots) <= N; running jobs occupying slots do not count) before a job or run overflows there, keeping remaining jobs on prefer. Disabled when prefer is unavailable."
     required: false
     default: ""
   light-jobs:
