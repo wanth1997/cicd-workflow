@@ -37,7 +37,17 @@ Rules, in order:
    is assigned greedily to the candidate with the smallest single-job finish
    ceil((busy + queued + assigned + 1) / slots) x factor (a tie goes to
    `prefer`; without slowdown and with fill prefer, `prefer`'s free slots
-   fill first). Outputs runs_on_heavy_jobs and heavy_runners list the
+   fill first). In auto and pool heavy picks when `prefer` is a candidate,
+   optional non-negative integers (0 allowed, empty unlimited) cap overflow
+   off `prefer`: max-overflow-per-run limits how many heavy jobs in this run
+   may go to non-prefer hosts, and max-overflow-ahead limits how many queued
+   heavy jobs may be waiting ahead on a non-prefer host before placement
+   (max(0, busy + queued + assigned - slots) <= N; running jobs on slots do
+   not count). Under split-heavy, remaining jobs stay on `prefer`; for an
+   indivisible whole-run or single-job heavy pick, any non-prefer host that
+   cannot take the run within both limits is excluded and the run stays on
+   `prefer` if none qualify. Both caps are disabled when `prefer` is
+   unavailable. Outputs runs_on_heavy_jobs and heavy_runners list the
    per-job assignments ordered fastest host first (factor, prefer, hosts);
    runner is the host with the most heavy jobs (tie to prefer, then hosts),
    and runs_on_heavy is runs_on_heavy_jobs[0]. When every candidate is full
@@ -226,6 +236,12 @@ def read_inputs():
     raw_split = os.environ.get("POOL_SPLIT_HEAVY", "")
     if raw_split not in ("", "false", "true"):
         raise InputError("split-heavy must be empty, true or false")
+    raw_max_overflow_per_run = os.environ.get("POOL_MAX_OVERFLOW_PER_RUN", "")
+    if raw_max_overflow_per_run and not re.fullmatch(r"0|[1-9][0-9]{0,5}", raw_max_overflow_per_run):
+        raise InputError("max-overflow-per-run must be empty or a non-negative integer")
+    raw_max_overflow_ahead = os.environ.get("POOL_MAX_OVERFLOW_AHEAD", "")
+    if raw_max_overflow_ahead and not re.fullmatch(r"0|[1-9][0-9]{0,5}", raw_max_overflow_ahead):
+        raise InputError("max-overflow-ahead must be empty or a non-negative integer")
     light_jobs = env("POOL_LIGHT_JOBS") or "1"
     if not re.fullmatch(r"[1-9][0-9]{0,5}", light_jobs):
         raise InputError("light-jobs must be empty or a positive integer")
@@ -248,6 +264,8 @@ def read_inputs():
         "warnings": warnings,
         "heavy_jobs": int(heavy_jobs),
         "split_heavy": raw_split == "true",
+        "max_overflow_per_run": int(raw_max_overflow_per_run) if raw_max_overflow_per_run else None,
+        "max_overflow_ahead": int(raw_max_overflow_ahead) if raw_max_overflow_ahead else None,
         "light_jobs": int(light_jobs),
         "group": group,
         "status_repo": status_repo,
@@ -613,10 +631,46 @@ def slowdown_reason(cands, cfg):
     return ranked[0], " ".join(parts) + " (slowdown)"
 
 
-def choose_slowdown(cands, cfg, honour_backlog):
+def waiting_ahead(ahead_count, slot_count):
+    """Queued jobs waiting ahead before placement (running jobs on slots do not count)."""
+    return max(0, ahead_count - slot_count)
+
+
+def overflow_allowed_cands(cands, cfg):
+    """Filter accepting candidates for an indivisible heavy pick under overflow caps."""
+    if "heavy" not in cfg["classes"]:
+        return cands
+    max_per_run = cfg["max_overflow_per_run"]
+    max_ahead = cfg["max_overflow_ahead"]
+    if max_per_run is None and max_ahead is None:
+        return cands
+    prefer_host = next((h for h in cands if h["host"] == cfg["prefer"]), None)
+    if prefer_host is None:
+        return cands
+    if max_per_run is not None and cfg["heavy_jobs"] > max_per_run:
+        return [prefer_host]
+    if max_ahead is not None:
+        return [
+            h for h in cands
+            if h["host"] == cfg["prefer"]
+            or waiting_ahead(
+                max(0, h["slots"]["heavy"] - h["free"]["heavy"]) + cfg["heavy_jobs"] - 1,
+                h["slots"]["heavy"],
+            ) <= max_ahead
+        ]
+    return cands
+
+
+def choose_slowdown(cands, pick_cands, cfg, honour_backlog):
     """Rule 6 with slowdown: the smallest finish; max-backlog when every candidate is full."""
     main = cfg["main"]
-    best, reason = slowdown_reason(cands, cfg)
+    best, reason = slowdown_reason(pick_cands, cfg)
+    if len(pick_cands) < len(cands):
+        sd_best, sd_reason = slowdown_reason(cands, cfg)
+        if sd_best["host"] == best["host"]:
+            reason = sd_reason
+        else:
+            reason = reason[:-len(" (slowdown)")] + " (slowdown, overflow capped)"
     if all(h["free"][main] <= 0 for h in cands):
         waiting = -best["free"][main] + 1   # jobs waiting for a slot there, this run included
         if honour_backlog and cfg["max_backlog"] is not None and waiting > cfg["max_backlog"]:
@@ -636,19 +690,38 @@ def choose_split(cands, cfg, honour_backlog):
     ahead = {h["host"]: max(0, h["slots"][main] - h["free"][main]) for h in cands}
     counts = {h["host"]: 0 for h in cands}
     prefer_host = next((h for h in cands if h["host"] == cfg["prefer"]), None)
+    max_per_run = cfg["max_overflow_per_run"]
+    max_ahead = cfg["max_overflow_ahead"]
+    overflow_count = 0
 
     for _ in range(cfg["heavy_jobs"]):
+        if prefer_host is not None and (max_per_run is not None or max_ahead is not None):
+            if max_per_run is not None and overflow_count >= max_per_run:
+                step_cands = [prefer_host]
+            elif max_ahead is not None:
+                step_cands = [
+                    h for h in cands
+                    if h["host"] == cfg["prefer"]
+                    or waiting_ahead(ahead[h["host"]], slots[h["host"]]) <= max_ahead
+                ]
+            else:
+                step_cands = cands
+        else:
+            step_cands = cands
+
         if (cfg["slowdown"] is None and cfg["fill"] == "prefer"
                 and prefer_host is not None and ahead[prefer_host["host"]] < slots[prefer_host["host"]]):
             picked = prefer_host
         else:
             picked = order(
-                cands,
+                step_cands,
                 lambda h: -(-(ahead[h["host"]] + 1) // slots[h["host"]]) * factors[h["host"]],
                 cfg,
             )[0]
         ahead[picked["host"]] += 1
         counts[picked["host"]] += 1
+        if prefer_host is not None and picked["host"] != cfg["prefer"]:
+            overflow_count += 1
 
     used = [h for h in cands if counts[h["host"]] > 0]
     used_ordered = sorted(used, key=lambda h: (factors[h["host"]], h["host"] != cfg["prefer"], rank[h["host"]]))
@@ -658,13 +731,20 @@ def choose_split(cands, cfg, honour_backlog):
     if len(used_ordered) == 1:
         best = used_ordered[0]
         if cfg["slowdown"] is not None:
-            _, reason = slowdown_reason(cands, cfg)
+            sd_best, sd_reason = slowdown_reason(cands, cfg)
+            if sd_best["host"] == best["host"]:
+                reason = sd_reason
+            else:
+                reason = f"{best['host']} finish {show(finish(best, cfg))} (slowdown, overflow capped)"
         elif best["free"][main] > 0:
             suffix = " (fill prefer)" if (cfg["fill"] == "prefer" and best["host"] == cfg["prefer"]) else ""
             reason = f"{best['host']} has {best['free'][main]} free {main} slot(s){suffix}"
         else:
             waiting = -best["free"][main] + counts[best["host"]]
-            reason = f"pool full, queued on {best['host']} ({waiting} job(s) waiting, this run included)"
+            if all(h["free"][main] <= 0 for h in cands):
+                reason = f"pool full, queued on {best['host']} ({waiting} job(s) waiting, this run included)"
+            else:
+                reason = f"queued on {best['host']} ({waiting} job(s) waiting, this run included; overflow capped)"
     else:
         parts = []
         for h in used_ordered:
@@ -692,10 +772,11 @@ def choose_split(cands, cfg, honour_backlog):
 
 def choose(cands, cfg, honour_backlog):
     """-> (host, reason) or (None, reason) for a backlog fallback."""
+    pick_cands = overflow_allowed_cands(cands, cfg)
     if cfg["slowdown"] is not None:
-        return choose_slowdown(cands, cfg, honour_backlog)
+        return choose_slowdown(cands, pick_cands, cfg, honour_backlog)
     main = cfg["main"]
-    roomy = [h for h in cands if h["free"][main] > 0]
+    roomy = [h for h in pick_cands if h["free"][main] > 0]
     if cfg["fill"] == "prefer":
         first = [h for h in roomy if h["host"] == cfg["prefer"]]
         if first:
@@ -703,7 +784,10 @@ def choose(cands, cfg, honour_backlog):
     if roomy:
         best = order(roomy, lambda h: -h["free"][main], cfg)[0]
         return best, f"{best['host']} has {best['free'][main]} free {main} slot(s)"
-    best = order(cands, lambda h: -h["free"][main], cfg)[0]
+    best = order(pick_cands, lambda h: -h["free"][main], cfg)[0]
+    if not all(h["free"][main] <= 0 for h in cands):
+        capped_waiting = -best["free"][main] + cfg["heavy_jobs"]
+        return best, f"queued on {best['host']} ({capped_waiting} job(s) waiting, this run included; overflow capped)"
     waiting = -best["free"][main] + 1   # jobs waiting for a slot there, this run included
     if honour_backlog and cfg["max_backlog"] is not None and waiting > cfg["max_backlog"]:
         return None, (f"pool full: {waiting} job(s) would wait on {best['host']}, "

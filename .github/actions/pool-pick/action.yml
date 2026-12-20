@@ -52,6 +52,14 @@ inputs:
     description: "Split heavy-jobs across accepting hosts by greedy expected finish: true or false (empty is false). Anything else fails the step. Without true, all heavy jobs go to one host."
     required: false
     default: ""
+  max-overflow-per-run:
+    description: "Empty: unlimited. Non-negative integer: in auto or pool when prefer is available (fresh, accepting, listed, slots > 0), caps how many heavy jobs in one run may overflow to non-prefer hosts (0 keeps all heavy jobs on prefer; indivisible runs stay on prefer when heavy-jobs exceeds the limit). Disabled when prefer is unavailable."
+    required: false
+    default: ""
+  max-overflow-ahead:
+    description: "Empty: unlimited. Non-negative integer: in auto or pool when prefer is available, caps how many queued heavy jobs may be waiting ahead on a non-prefer host (max(0, busy + queued + assigned - slots) <= N; running jobs occupying slots do not count) before a job or run overflows there, keeping remaining jobs on prefer. Disabled when prefer is unavailable."
+    required: false
+    default: ""
   light-jobs:
     description: "Light jobs this run has (a positive integer, 1 when empty); used by rule 9 only: light stays on heavy's host while it has this many free light slots, and with fewer (but some) free there moves only to a host with more free light slots."
     required: false
@@ -115,6 +123,8 @@ runs:
         POOL_SLOWDOWN: ${{ inputs.slowdown }}
         POOL_HEAVY_JOBS: ${{ inputs.heavy-jobs }}
         POOL_SPLIT_HEAVY: ${{ inputs.split-heavy }}
+        POOL_MAX_OVERFLOW_PER_RUN: ${{ inputs.max-overflow-per-run }}
+        POOL_MAX_OVERFLOW_AHEAD: ${{ inputs.max-overflow-ahead }}
         POOL_LIGHT_JOBS: ${{ inputs.light-jobs }}
         POOL_RUNNER_GROUP_ID: ${{ inputs.runner-group-id }}
         POOL_PR_HEAD_REPO: ${{ inputs.pr-head-repo }}
