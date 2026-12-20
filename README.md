@@ -111,7 +111,14 @@ For valid inputs it applies these rules in order.
    each heavy job is assigned greedily to the candidate with the smallest
    single-job finish `ceil((busy + queued + assigned + 1) / slots) × factor`
    (a tie goes to `prefer`, then to `hosts`; without `slowdown` and with
-   `fill: prefer`, `prefer`'s free slots fill first). `runs_on_heavy_jobs`
+   `fill: prefer`, `prefer`'s free slots fill first). When `prefer` is a
+   candidate (fresh, `accepting`, serves the repository, and has slots for
+   every requested class), optional positive-integer caps bound overflow off
+   `prefer`: `max-overflow-per-run` limits how many heavy jobs in one run
+   may go to non-`prefer` hosts, and `max-overflow-ahead` skips a
+   non-`prefer` host once its virtual queue (`busy + queued + assigned`)
+   reaches the limit, keeping remaining jobs on `prefer`. Both caps are
+   disabled when `prefer` is unavailable. `runs_on_heavy_jobs`
    and `heavy_runners` list the per-job assignments ordered fastest host
    first (`(factor, host != prefer, hosts order)`), so callers can place
    longer critical-path jobs at low indices and let shorter jobs overflow
@@ -194,6 +201,8 @@ it, "Re-run all jobs" picks again.
 | `slowdown` | empty | Empty: `fill` decides (rule 6). `<host>=<factor>[,<host>=<factor>]`: each host a distinct valid host id (not `auto`, `pool` or `github`), factor a decimal from 1.0 to 10.0 with at most two decimal places, a host not listed is 1.0; `auto` and `pool` pick the smallest finish (rule 6). A valid host id not in `hosts` is ignored with a warning. Usually `vars.POOL_SLOWDOWN`. Anything else fails the step. |
 | `heavy-jobs` | `1` when empty | Main-class jobs this run expects, a positive integer (up to six digits); used by `slowdown` and `split-heavy`, and sets the length of `runs_on_heavy_jobs` and `heavy_runners`. Anything else fails the step. |
 | `split-heavy` | empty (`false`) | `true` or `false` (empty is `false`): split `heavy-jobs` across accepting hosts by greedy expected finish (rule 6). Anything else fails the step. |
+| `max-overflow-per-run` | empty | Empty: unlimited. Positive integer (up to six digits): with `split-heavy: "true"` and `prefer` available, caps how many heavy jobs in one run may overflow to non-`prefer` hosts (rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
+| `max-overflow-ahead` | empty | Empty: unlimited. Positive integer (up to six digits): with `split-heavy: "true"` and `prefer` available, skips a non-`prefer` host once its virtual queue (`busy + queued + assigned`) reaches this limit (rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
 | `light-jobs` | `1` | Light jobs this run has, a positive integer (up to six digits; empty is 1); used only by rule 9. Anything else fails the step. |
 | `max-backlog` | empty | An empty input allows unlimited queuing. With a limit of N (up to six decimal digits), `auto` selects GitHub-hosted if more than N jobs would wait, including this run. |
 | `runner-group-id` | none, required for a pool pick | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID selects GitHub-hosted. |
@@ -254,7 +263,10 @@ both hosts.
 To let a multi-job run overflow individual heavy jobs instead of moving the
 whole run at once, add `split-heavy: "true"` and index `runs_on_heavy_jobs`
 and `heavy_runners` (putting longer jobs at low indices, which receive the
-fastest host first):
+fastest host first). Optionally add `max-overflow-per-run` and
+`max-overflow-ahead` to bound how many jobs overflow off `prefer` while
+`prefer` is available (both caps automatically turn off if `prefer` goes
+offline or stops accepting):
 
 ```yaml
 jobs:
@@ -275,6 +287,8 @@ jobs:
           slowdown: ${{ vars.POOL_SLOWDOWN }}   # ubuntu=2.2
           heavy-jobs: "4"
           split-heavy: "true"
+          max-overflow-per-run: "2"
+          max-overflow-ahead: "2"
   heavy:
     needs: pick
     strategy:

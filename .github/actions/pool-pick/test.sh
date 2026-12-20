@@ -1967,4 +1967,263 @@ diff -u "$tmp/v017.absent" <(printf '%s\n' \
 [[ "$heavy_slowdown" == "1.0" ]] || fail "split-heavy absent heavy_slowdown: $heavy_slowdown"
 cases=$((cases + 3))
 
-echo "pool-pick: $cases cases passed (rules 1-9, split-heavy, fixtures, token handling, outputs)"
+### bounded overflow: max-overflow-per-run and max-overflow-ahead under split-heavy.
+# Malformed values (zero, negative, float, non-integer, leading zero, >6 digits, padded, whitespace, fullwidth) fail before any lookup.
+for bad in 0 -1 -5 1.5 two 01 1234567 '2 ' ' 2' ' ' $'\t' $'2\n' ２; do
+  pick POOL_MAX_OVERFLOW_PER_RUN="$bad"
+  cases=$((cases + 1))
+  [[ "$code" == 1 && -z "$got" ]] || fail "max-overflow-per-run '$bad' was accepted: exit $code, runner '$got'"
+  grep -qF '::error title=pool-pick::max-overflow-per-run must be empty or a positive integer' <<<"$out" ||
+    fail "max-overflow-per-run '$bad': no error"$'\n'"$out"
+  no_lookup "max-overflow-per-run '$bad'"
+
+  pick POOL_MAX_OVERFLOW_AHEAD="$bad"
+  cases=$((cases + 1))
+  [[ "$code" == 1 && -z "$got" ]] || fail "max-overflow-ahead '$bad' was accepted: exit $code, runner '$got'"
+  grep -qF '::error title=pool-pick::max-overflow-ahead must be empty or a positive integer' <<<"$out" ||
+    fail "max-overflow-ahead '$bad': no error"$'\n'"$out"
+  no_lookup "max-overflow-ahead '$bad'"
+done
+
+# Unset and empty overflow caps under split-heavy=true produce byte-identical v0.18.0 outputs.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+cp "$tmp/out" "$tmp/out.uncapped"
+cp "$tmp/summary" "$tmp/summary.uncapped"
+printf '%s\n' "$out" > "$tmp/stdout.uncapped"
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN= POOL_MAX_OVERFLOW_AHEAD=
+cmp -s "$tmp/out" "$tmp/out.uncapped" || fail "empty overflow caps GITHUB_OUTPUT differs from absent"
+cmp -s "$tmp/summary" "$tmp/summary.uncapped" || fail "empty overflow caps summary differs from absent"
+diff -u "$tmp/stdout.uncapped" <(printf '%s\n' "$out") || fail "empty overflow caps stdout differs from absent"
+cases=$((cases + 1))
+
+# max-overflow-per-run alone: same 10-job state (uncapped 7 win, 3 ubuntu).
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=2
+want_split "max-overflow-per-run=2 caps overflow at 2 (8 win, 2 ubuntu)" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 8 win (finish 5.0), 2 ubuntu (finish 4.4) (slowdown)"
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=1
+want_split "max-overflow-per-run=1 caps overflow at 1 (9 win, 1 ubuntu)" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","win","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 9 win (finish 5.0), 1 ubuntu (finish 2.2) (slowdown)"
+# mode=pool also honours max-overflow-per-run when prefer is accepting.
+pick POOL_MODE=pool POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=2
+want_split "max-overflow-per-run=2 in mode pool" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 8 win (finish 5.0), 2 ubuntu (finish 4.4) (slowdown)"
+# Without slowdown (fill=prefer): max-overflow-per-run caps overflow to non-prefer.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=4'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_SPLIT_HEAVY=true POOL_FILL=prefer POOL_PREFER=win POOL_HEAVY_JOBS=4 POOL_MAX_OVERFLOW_PER_RUN=1
+want_split "max-overflow-per-run=1 without slowdown (fill prefer)" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","ubuntu"]' \
+  "1.0" \
+  "split 4 heavy: 3 win (finish 2.0), 1 ubuntu (finish 1.0) (fill prefer)"
+# When prefer is slower (ubuntu=2.2), capping overflow to win still keeps fastest-first sort order (win then ubuntu).
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=ubuntu POOL_MAX_OVERFLOW_PER_RUN=1
+want_split "max-overflow-per-run=1 with slower prefer keeps fastest-first sort" ubuntu \
+  '["pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","ubuntu","ubuntu","ubuntu"]' \
+  "2.2" \
+  "split 4 heavy: 1 win (finish 1.0), 3 ubuntu (finish 4.4) (slowdown)"
+[[ "$heavy" == '"pool-win-heavy"' ]] || fail "slower prefer cap: runs_on_heavy $heavy"
+
+# max-overflow-ahead alone: counts busy + queued + assigned on each non-prefer host.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1' 'classes.heavy.queued=0'
+# ubuntu starts at ahead=1 -> accepts 1 job (ahead=2), then skipped -> 9 win, 1 ubuntu.
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_AHEAD=2
+want_split "max-overflow-ahead=2 with ubuntu busy=1 allows 1 overflow" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","win","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 9 win (finish 5.0), 1 ubuntu (finish 2.2) (slowdown)"
+# ubuntu starts at busy=1, queued=1 (ahead=2 >= 2) -> 0 overflow, all 10 stay on win.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1' 'classes.heavy.queued=1'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_AHEAD=2
+want_split "max-overflow-ahead=2 with ubuntu busy=1 queued=1 blocks all overflow" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win","win","win","win","win","win","win","win"]' \
+  "1.0" \
+  "win finish 5.0 < ubuntu 13.2 (slowdown)"
+# When max-overflow-ahead keeps all jobs on prefer even though non-prefer has a smaller whole-run finish,
+# reason reports prefer's finish with overflow capped instead of naming the skipped host as faster.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=10'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_AHEAD=2
+want_split "max-overflow-ahead=2 keeps all on slower-finish prefer without bogus reason" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win","win"]' \
+  "1.0" \
+  "win finish 8.0 (slowdown, overflow capped)"
+# Without slowdown, when prefer is full and non-prefer has a free slot but is skipped by max-overflow-ahead,
+# reason does not falsely claim "pool full".
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.slots=3' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=2
+want_split "max-overflow-ahead=2 without slowdown when non-prefer has free slot" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win"]' \
+  "1.0" \
+  "queued on win (3 job(s) waiting, this run included; overflow capped)"
+
+# Both caps together on 2 hosts: whichever cap binds first stops overflow.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=15'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+# Uncapped would be 6 win, 4 ubuntu. With per-run=2 and ahead=3:
+# ubuntu busy=0 -> per-run=2 binds -> 8 win, 2 ubuntu.
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=2 POOL_MAX_OVERFLOW_AHEAD=3
+want_split "both caps (per-run=2, ahead=3), ubuntu idle: per-run binds" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 8 win (finish 6.0), 2 ubuntu (finish 2.2) (slowdown)"
+# ubuntu busy=2 -> ahead=3 binds after 1 job -> 9 win, 1 ubuntu.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=2 POOL_MAX_OVERFLOW_AHEAD=3
+want_split "both caps (per-run=2, ahead=3), ubuntu busy=2: ahead binds" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","win","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 9 win (finish 6.0), 1 ubuntu (finish 4.4) (slowdown)"
+# ubuntu busy=2, queued=1 (ahead=3) -> ahead=3 blocks all overflow -> 10 win.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=2 POOL_MAX_OVERFLOW_AHEAD=3
+want_split "both caps (per-run=2, ahead=3), ubuntu ahead=3: zero overflow" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy"]' \
+  '["win","win","win","win","win","win","win","win","win","win"]' \
+  "1.0" \
+  "win finish 6.0 < ubuntu 15.4 (slowdown)"
+
+# Both caps together on 3 hosts: ubuntu skipped by ahead=2, ubuntu2 takes 1 then stopped by per-run=1.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=6'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
+var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_HOSTS=win,ubuntu,ubuntu2 POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=1.5,ubuntu2=2.0 \
+  POOL_HEAVY_JOBS=4 POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_OVERFLOW_AHEAD=2
+want_split "both caps on 3 hosts: ubuntu skipped by ahead, ubuntu2 capped by per-run" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu2-heavy"]' \
+  '["win","win","win","ubuntu2"]' \
+  "1.0" \
+  "split 4 heavy: 3 win (finish 6.0), 1 ubuntu2 (finish 2.0) (slowdown)"
+# 3 hosts with max-overflow-per-run=2 alone caps total overflow across ubuntu + ubuntu2 combined.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_HOSTS=win,ubuntu,ubuntu2 POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=1.5,ubuntu2=2.0 \
+  POOL_HEAVY_JOBS=5 POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=2
+want_split "max-overflow-per-run=2 caps combined overflow across 2 non-prefer hosts" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","ubuntu","ubuntu"]' \
+  "1.0" \
+  "split 5 heavy: 3 win (finish 6.0), 2 ubuntu (finish 1.5) (slowdown)"
+rm -f "$tmp/var-ubuntu2.body"
+
+# Prefer unavailable: both caps are automatically disabled (offline, paused, held, draining, xl slots==0, unlisted).
+for case_spec in \
+  "offline|status-valid-win-accepting.json|121|" \
+  "paused|status-valid-win-paused.json|10|" \
+  "held|status-valid-win-held.json|10|" \
+  "draining|status-valid-win-accepting.json|10|state=\"draining\"" \
+  "xl-slots-0|status-valid-win-accepting.json|10|classes.heavy.slots=0" \
+  "unlisted|status-valid-win-accepting.json|10|repos=[\"pool-canary\"]"; do
+  IFS='|' read -r label fixture age patch <<<"$case_spec"
+  reset
+  if [[ -n "$patch" ]]; then
+    var win "$fixture" "$age" "$patch"
+  else
+    var win "$fixture" "$age"
+  fi
+  var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
+  pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win \
+    POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_OVERFLOW_AHEAD=2
+  want_split "prefer unavailable ($label): overflow caps disabled, all 4 go to ubuntu" ubuntu \
+    '["pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
+    '["ubuntu","ubuntu","ubuntu","ubuntu"]' \
+    "2.2" \
+    "ubuntu finish 8.8 (slowdown)"
+done
+# Prefer unavailable + max-backlog still falls back to GitHub-hosted when remaining candidate exceeds max-backlog.
+# (ubuntu still busy=2, queued=1 -> free=-1, +4 jobs = 5 waiting.)
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_OVERFLOW_AHEAD=2 POOL_MAX_BACKLOG=4
+want_split "prefer unavailable + max-backlog 4 falls back to github" github \
+  '["ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
+  '["github","github","github","github"]' \
+  "1.0" \
+  "pool full: 5 job(s) would wait on ubuntu, over max-backlog 4 (ubuntu finish 8.8 (slowdown))"
+
+# max-backlog invariant with caps: capping overflow pushes more waiting jobs onto prefer, triggering fallback.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
+# Uncapped: 8 win (waiting=16), 2 ubuntu (waiting=2). With max-overflow-per-run=1: 9 win (waiting=17), 1 ubuntu (waiting=1).
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_BACKLOG=17
+want_split "max-overflow-per-run=1, max-backlog 17 allows 17 waiting on win" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
+  '["win","win","win","win","win","win","win","win","win","ubuntu"]' \
+  "1.0" \
+  "split 10 heavy: 9 win (finish 5.0), 1 ubuntu (finish 4.4) (slowdown)"
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_BACKLOG=16
+want_split "max-overflow-per-run=1, max-backlog 16 sends whole run to github" github \
+  '["ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
+  '["github","github","github","github","github","github","github","github","github","github"]' \
+  "1.0" \
+  "pool full: 17 job(s) would wait on win, over max-backlog 16 (split 10 heavy: 9 win (finish 5.0), 1 ubuntu (finish 4.4) (slowdown))"
+# mode=pool ignores max-backlog even with overflow caps.
+pick POOL_MODE=pool POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_BACKLOG=0
+want "max-overflow-per-run=1, mode pool ignores max-backlog" win
+
+# Fast lane takes precedence over split-heavy and both overflow caps.
+fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
+fast_reset
+pick "${marked[@]}" POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_OVERFLOW_AHEAD=1
+want_split "bounded overflow: fast lane still takes precedence" win \
+  '["pool-win-heavy-fast","pool-win-heavy-fast","pool-win-heavy-fast","pool-win-heavy-fast"]' \
+  '["win","win","win","win"]' \
+  "1.0" \
+  "fast lane: feat/urgent-fix is marked, win takes its heavy jobs on pool-win-heavy-fast (heavy slots full, it takes the next free one)"
+fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
+
+# split-heavy=false is unaffected when valid overflow caps are set.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=16'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win
+cp "$tmp/out" "$tmp/out.nosplit.nocap"
+pick POOL_SPLIT_HEAVY=false POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win \
+  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_OVERFLOW_AHEAD=1
+cmp -s "$tmp/out" "$tmp/out.nosplit.nocap" || fail "split-heavy=false affected by overflow caps"
+want "split-heavy=false ignores overflow caps and still moves whole run to ubuntu" ubuntu
+
+echo "pool-pick: $cases cases passed (rules 1-9, split-heavy, bounded overflow, fixtures, token handling, outputs)"
