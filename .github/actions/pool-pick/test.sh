@@ -2242,7 +2242,8 @@ pick POOL_MODE=pool POOL_HEAVY_JOBS=1 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=1
 want_split "single-job mode pool max-overflow-ahead=1 stays on win" win \
   '["pool-win-heavy"]' '["win"]' "1.0" \
   "pool full, queued on win (11 job(s) waiting, this run included)"
-# Ordinary auto single-job without slowdown when ubuntu has free slots: max-overflow-per-run=0 keeps job on full win.
+# Ordinary auto single-job and multi-job whole-run without slowdown when ubuntu has free slots:
+# max-overflow-per-run=0 keeps jobs on full win and reports all heavy jobs + existing queue.
 reset
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
@@ -2256,6 +2257,59 @@ pick POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=1
 want_split "single-job max-overflow-per-run=1 allows overflow to ubuntu" ubuntu \
   '["pool-ubuntu-heavy"]' '["ubuntu"]' "1.0" \
   "ubuntu has 2 free heavy slot(s)"
+pick POOL_SPLIT_HEAVY=false POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=0
+want_split "multi-job whole-run max-overflow-per-run=0 counts all 3 heavy jobs in capped queue reason" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' '["win","win","win"]' "1.0" \
+  "queued on win (3 job(s) waiting, this run included; overflow capped)"
+says "multi-job whole-run capped queue annotation" notice \
+  "pool-pick: auto picks win: queued on win (3 job(s) waiting, this run included; overflow capped)"
+grep -qxF "    pool-pick: auto picks win: queued on win (3 job(s) waiting, this run included; overflow capped)" "$tmp/summary" ||
+  fail "multi-job whole-run capped queue summary: $(cat "$tmp/summary")"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=5'
+pick POOL_SPLIT_HEAVY=false POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=0
+want_split "multi-job whole-run max-overflow-per-run=0 counts existing queue plus 3 heavy jobs" win \
+  '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' '["win","win","win"]' "1.0" \
+  "queued on win (8 job(s) waiting, this run included; overflow capped)"
+says "multi-job whole-run queued+existing capped annotation" notice \
+  "pool-pick: auto picks win: queued on win (8 job(s) waiting, this run included; overflow capped)"
+grep -qxF "    pool-pick: auto picks win: queued on win (8 job(s) waiting, this run included; overflow capped)" "$tmp/summary" ||
+  fail "multi-job whole-run queued+existing capped summary: $(cat "$tmp/summary")"
+cases=$((cases + 2))
+
+# Whole-run (split-heavy=false) checks last job's waiting count: max(0, ahead + heavy-jobs - 1 - slots) <= N.
+# Both hosts 2/2 busy, win queued=10, ubuntu queued=0, heavy-jobs=3 -> last job on ubuntu sees 2 waiting ahead.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=10'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
+for m in auto pool; do
+  pick POOL_MODE="$m" POOL_SPLIT_HEAVY=false POOL_HEAVY_JOBS=3 POOL_PREFER=win \
+    POOL_MAX_OVERFLOW_PER_RUN=3 POOL_MAX_OVERFLOW_AHEAD=0
+  want_split "whole-run ($m) max-overflow-ahead=0 keeps 3-job run on win (last job would see 2 waiting)" win \
+    '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' '["win","win","win"]' "1.0" \
+    "pool full, queued on win (11 job(s) waiting, this run included)"
+  pick POOL_MODE="$m" POOL_SPLIT_HEAVY=false POOL_HEAVY_JOBS=3 POOL_PREFER=win \
+    POOL_MAX_OVERFLOW_PER_RUN=3 POOL_MAX_OVERFLOW_AHEAD=1
+  want_split "whole-run ($m) max-overflow-ahead=1 with last job at N+1=2 waiting stays on win" win \
+    '["pool-win-heavy","pool-win-heavy","pool-win-heavy"]' '["win","win","win"]' "1.0" \
+    "pool full, queued on win (11 job(s) waiting, this run included)"
+  pick POOL_MODE="$m" POOL_SPLIT_HEAVY=false POOL_HEAVY_JOBS=3 POOL_PREFER=win \
+    POOL_MAX_OVERFLOW_PER_RUN=3 POOL_MAX_OVERFLOW_AHEAD=2
+  want_split "whole-run ($m) max-overflow-ahead=2 with last job at N=2 waiting allows ubuntu" ubuntu \
+    '["pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' '["ubuntu","ubuntu","ubuntu"]' "1.0" \
+    "pool full, queued on ubuntu (1 job(s) waiting, this run included)"
+done
+# Whole-run with free slots on ubuntu (2 slots, 0 busy -> free=2), heavy-jobs=4 -> last job sees max(0, 4-1-2)=1 waiting.
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0' 'classes.heavy.queued=0'
+for m in auto pool; do
+  pick POOL_MODE="$m" POOL_SPLIT_HEAVY=false POOL_HEAVY_JOBS=4 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=0
+  want_split "whole-run ($m) idle ubuntu, heavy-jobs=4, ahead=0 (last job N+1=1 waiting) stays on win" win \
+    '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy"]' '["win","win","win","win"]' "1.0" \
+    "queued on win (14 job(s) waiting, this run included; overflow capped)"
+  pick POOL_MODE="$m" POOL_SPLIT_HEAVY=false POOL_HEAVY_JOBS=4 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=1
+  want_split "whole-run ($m) idle ubuntu, heavy-jobs=4, ahead=1 (last job N=1 waiting) allows ubuntu" ubuntu \
+    '["pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' '["ubuntu","ubuntu","ubuntu","ubuntu"]' "1.0" \
+    "ubuntu has 2 free heavy slot(s)"
+done
 
 # Whole-run (split-heavy=false) with slowdown and heavy-jobs=9 enforces both caps.
 reset
@@ -2277,18 +2331,23 @@ wantr "whole-run max-overflow-per-run=9 allows 9 jobs on ubuntu" ubuntu "ubuntu 
 # mode=pool whole-run also honours max-overflow-per-run.
 pick POOL_MODE=pool POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=1
 wantr "whole-run mode pool max-overflow-per-run=1 stays on win" win "win finish 14.0 (slowdown, overflow capped)"
-# Whole-run max-overflow-ahead boundary: ubuntu 1 waiting -> ahead=1 allows ubuntu, ahead=0 keeps on win.
+# Whole-run max-overflow-ahead boundary with slowdown: ubuntu 2/2 busy, 1 queued (free=-1), heavy-jobs=9 ->
+# last job sees max(0, 9 - 1 - (-1)) = 9 waiting ahead: ahead=9 allows ubuntu, ahead=8 keeps on win.
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
-pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=1
-wantr "whole-run max-overflow-ahead=1 with 1 waiting allows ubuntu" ubuntu "ubuntu finish 13.2 < win 14.0 (slowdown)"
-pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=0
-wantr "whole-run max-overflow-ahead=0 with 1 waiting stays on win" win "win finish 14.0 (slowdown, overflow capped)"
-# Whole-run with 3 hosts: ubuntu excluded by max-overflow-ahead=1, ubuntu2 eligible and beats win.
+for m in auto pool; do
+  pick POOL_MODE="$m" POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=9
+  wantr "whole-run ($m) max-overflow-ahead=9 with last job at N=9 waiting allows ubuntu" ubuntu \
+    "ubuntu finish 13.2 < win 14.0 (slowdown)"
+  pick POOL_MODE="$m" POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_PREFER=win POOL_MAX_OVERFLOW_AHEAD=8
+  wantr "whole-run ($m) max-overflow-ahead=8 with last job at N+1=9 waiting stays on win" win \
+    "win finish 14.0 (slowdown, overflow capped)"
+done
+# Whole-run with 3 hosts: ubuntu (free=-2, last job 10 waiting) excluded by ahead=9, ubuntu2 (free=-1, last job 9 waiting) wins.
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=20'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=2'
 var ubuntu2 status-valid-ubuntu-accepting.json 10 'host="ubuntu2"' 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
 pick POOL_HOSTS=win,ubuntu,ubuntu2 POOL_SLOWDOWN=ubuntu=1.5,ubuntu2=2.0 POOL_HEAVY_JOBS=9 POOL_PREFER=win \
-  POOL_MAX_OVERFLOW_AHEAD=1
+  POOL_MAX_OVERFLOW_AHEAD=9
 wantr "whole-run 3 hosts: ubuntu skipped by ahead, ubuntu2 wins" ubuntu2 \
   "ubuntu2 finish 12.0 < win 16.0 (slowdown, overflow capped)"
 rm -f "$tmp/var-ubuntu2.body"

@@ -653,7 +653,10 @@ def overflow_allowed_cands(cands, cfg):
         return [
             h for h in cands
             if h["host"] == cfg["prefer"]
-            or waiting_ahead(max(0, h["slots"]["heavy"] - h["free"]["heavy"]), h["slots"]["heavy"]) <= max_ahead
+            or waiting_ahead(
+                max(0, h["slots"]["heavy"] - h["free"]["heavy"]) + cfg["heavy_jobs"] - 1,
+                h["slots"]["heavy"],
+            ) <= max_ahead
         ]
     return cands
 
@@ -782,9 +785,10 @@ def choose(cands, cfg, honour_backlog):
         best = order(roomy, lambda h: -h["free"][main], cfg)[0]
         return best, f"{best['host']} has {best['free'][main]} free {main} slot(s)"
     best = order(pick_cands, lambda h: -h["free"][main], cfg)[0]
-    waiting = -best["free"][main] + 1   # jobs waiting for a slot there, this run included
     if not all(h["free"][main] <= 0 for h in cands):
-        return best, f"queued on {best['host']} ({waiting} job(s) waiting, this run included; overflow capped)"
+        capped_waiting = -best["free"][main] + cfg["heavy_jobs"]
+        return best, f"queued on {best['host']} ({capped_waiting} job(s) waiting, this run included; overflow capped)"
+    waiting = -best["free"][main] + 1   # jobs waiting for a slot there, this run included
     if honour_backlog and cfg["max_backlog"] is not None and waiting > cfg["max_backlog"]:
         return None, (f"pool full: {waiting} job(s) would wait on {best['host']}, "
                       f"over max-backlog {cfg['max_backlog']}")
