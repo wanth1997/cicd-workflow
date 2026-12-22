@@ -120,10 +120,8 @@ collect() { # PATH WHAT: every page of a list, as one JSON array in $work/list
       die "cannot read $2: the answer is not a list"
     # Follow the header, not the page length: a page before the last can be short.
     grep -qi '^link:.*rel="next"' "$work/head" || break
-    if ((page == 100)); then
-      note warning "read only the first 100 pages of $2"
-      break
-    fi
+    # Never go on with part of a list.
+    ((page < 100)) || die "cannot read $2: there are more than 100 pages of 100, and part of a list is not used"
     page=$((page + 1))
   done
   jq -s 'add | unique_by(.id)' "$work/pages" > "$work/list"
@@ -286,8 +284,13 @@ put() {
       --header 'Content-Type: application/octet-stream' --upload-file "$path"
     [[ "$http" == 201 ]] || die "cannot upload $name, so $tag was not published: $(why)"
     body -e --arg name "$name" --arg sha "sha256:$sha" --argjson size "$size" \
-      '.name == $name and .size == $size and .state == "uploaded" and (.digest // $sha) == $sha' > /dev/null ||
+      '.name == $name and .size == $size and .state == "uploaded" and (.digest == null or .digest == $sha)' > /dev/null ||
       die "GitHub did not store $name as it was sent, so $tag was not published"
+    if [[ "$(body .digest)" == null ]]; then
+      download "$(body .id)" "$name" "$size"
+      rm "$work/files/$name"
+      [[ "$got" == "$sha" ]] || die "GitHub did not store $name as it was sent, so $tag was not published"
+    fi
   done < "$work/uploads"
 
   jq -n --arg tag "$tag" --arg target "$target" \
@@ -337,6 +340,8 @@ get() {
   find_release
   [[ -n "$release_id" ]] ||
     die "there is no published release $tag: put has not finished, prune deleted it, or the token cannot see it. $(why)"
+  body -e '.prerelease == true and .draft == false' > /dev/null ||
+    die "$tag is not a prerelease, so it is not what put published; nothing was downloaded"
   assets "$release_id"
   if [[ "$wanted" == '[]' ]]; then wanted="$(jq -c 'map(.name)' "$work/list")"; fi
   [[ "$wanted" != '[]' ]] || die "the release $tag has no files"
@@ -351,8 +356,9 @@ get() {
     read -r id size digest <<< "$line"
     want="$digest"
     if [[ -n "$expected" ]]; then want="$(jq -r --arg name "$name" '.[$name]' <<< "$expected")"; fi
+    [[ "$want" != none ]] || die "GitHub reports no digest for $name, so the download cannot be checked at all: pass sha256"
     download "$id" "$name" "$size"
-    [[ "$want" == none || "$got" == "$want" ]] ||
+    [[ "$got" == "$want" ]] ||
       die "sha256 of $name in $tag does not match: expected $want, got $got. No file was kept"
     sums="$(set_sha "$sums" "$name" "$got")"
   done < "$work/wanted"
@@ -376,9 +382,53 @@ get() {
 
 # --- prune -------------------------------------------------------------------
 
+expired() { # FILE: a release or a list; an "id tag kind since" line for each one prune may delete
+  # What follows the prefix must be exactly a commit or a run id, so ci-soak-
+  # does not match the workflow soak-long. A draft counts only when put made it.
+  # The age is by GitHub's clock: a wrong runner clock would delete too early.
+  jq -r --arg date "$(server_date)" --arg prefix "$prefix" --arg rest "$rest" --argjson days "$days" '
+    ($date | strptime("%a, %d %b %Y %H:%M:%S GMT") | mktime) as $now
+    | if type == "array" then .[] else . end
+    | select(.prerelease == true)
+    | select(.tag_name | startswith($prefix) and (.[($prefix | length):] | test($rest)))
+    | (if .draft == false then .published_at
+       else (.body // "" | capture("^release-store created=(?<at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) ") | .at)
+       end) as $since
+    | select($since != null and $now - ($since | fromdateiso8601) > $days * 86400)
+    | "\(.id) \(.tag_name) \(if .draft then "draft" else "prerelease" end) \($since)"' "$1" 2> /dev/null
+}
+
+read_ref() { # sets ref: what the tag $tag points to, empty when there is none; false when that is unknown
+  ref=""
+  api GET "/git/ref/tags/$tag"
+  if [[ "$http" == 200 ]]; then ref="$(body .object.sha)"; fi
+  [[ "$http" == 200 || "$http" == 404 ]]
+}
+
+delete_tag() { # SHA: the tag of the release just deleted, unless somebody used it again
+  local kept="deleted the release $tag but kept its tag" unknown="so look at it by hand"
+  read_ref || die "$kept: cannot look up the tag, $unknown: $(why)"
+  if [[ -z "$ref" ]]; then return 0; fi
+  if [[ "$ref" != "$1" ]]; then
+    note warning "$kept: it points elsewhere now"
+    return 0
+  fi
+  # Last, because a new release may well point to the same commit.
+  api GET "/releases/tags/$tag"
+  if [[ "$http" == 200 ]]; then
+    note warning "$kept: another release uses it now"
+    return 0
+  fi
+  [[ "$http" == 404 ]] || die "$kept: cannot look up a new release, $unknown: $(why)"
+  api DELETE "/git/refs/tags/$tag"
+  if [[ "$http" != 204 && "$http" != 404 ]] && ! grep -q 'Reference does not exist' "$work/body"; then
+    die "deleted the release $tag but not its tag, which must be deleted by hand: $(why)"
+  fi
+}
+
 prune() {
   local prefix="${RELEASE_STORE_PREFIX:-}" days="${RELEASE_STORE_DAYS:-}"
-  local rest='^[0-9]+$' verb="to delete" id kind since found=0 deleted=0 pruned='[]'
+  local rest='^[0-9]+$' verb="to delete" id kind since again ref before found=0 deleted=0 pruned='[]'
   need="write"
   [[ "$prefix" =~ $prefix_re ]] || die "prefix must be rc- or ci-<workflow>-, got '$prefix'"
   [[ "$days" =~ ^[1-9][0-9]{0,3}$ ]] || die "days must be 1 to 9999, got '$days'"
@@ -386,20 +436,7 @@ prune() {
   if [[ "$dry_run" == true ]]; then verb="would delete"; fi
 
   collect /releases "the releases"
-  # What follows the prefix must be exactly a commit or a run id, so ci-soak-
-  # does not match the workflow soak-long. A draft counts only when put made it.
-  # The age is by GitHub's clock: a wrong runner clock would delete too early.
-  jq -r --arg date "$(server_date)" --arg prefix "$prefix" --arg rest "$rest" --argjson days "$days" '
-    ($date | strptime("%a, %d %b %Y %H:%M:%S GMT") | mktime) as $now
-    | .[]
-    | select(.prerelease == true)
-    | select(.tag_name | startswith($prefix) and (.[($prefix | length):] | test($rest)))
-    | (if .draft == false then .published_at
-       else (.body // "" | capture("^release-store created=(?<at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) ") | .at)
-       end) as $since
-    | select($since != null and $now - ($since | fromdateiso8601) > $days * 86400)
-    | "\(.id) \(.tag_name) \(if .draft then "draft" else "prerelease" end) \($since)"' \
-    "$work/list" > "$work/old" 2> /dev/null || die "cannot read the dates of the releases; nothing was deleted"
+  expired "$work/list" > "$work/old" || die "cannot read the dates of the releases; nothing was deleted"
 
   while read -r id tag kind since; do
     found=$((found + 1))
@@ -414,24 +451,24 @@ prune() {
 
   pruned='[]'
   while read -r id tag kind since; do
-    # Somebody may have made it a full release since the list was read.
+    before=""
+    # A draft has no tag of its own: one with that name belongs to a published release.
+    if [[ "$kind" == prerelease ]]; then
+      read_ref || die "deleted $deleted of $found, then cannot look up the tag $tag: $(why)"
+      before="$ref"
+    fi
+    # Somebody may have edited or republished it since the list was read.
     api GET "/releases/$id"
     if [[ "$http" == 404 ]]; then continue; fi
     [[ "$http" == 200 ]] || die "deleted $deleted of $found, then cannot read $tag: $(why)"
-    if ! body -e --arg tag "$tag" --arg kind "$kind" \
-      '.prerelease == true and .tag_name == $tag and .draft == ($kind == "draft")' > /dev/null; then
+    again="$(expired "$work/body")" || die "deleted $deleted of $found, then cannot read the date of $tag"
+    if [[ "$again" != "$id $tag $kind $since" ]]; then
       note warning "$tag changed after the list was read; it was not deleted"
       continue
     fi
     api DELETE "/releases/$id"
     [[ "$http" == 204 ]] || die "deleted $deleted of $found, then cannot delete the release $tag: $(why)"
-    # A draft has no tag of its own: one with that name belongs to a published release.
-    if [[ "$kind" == prerelease ]]; then
-      api DELETE "/git/refs/tags/$tag"
-      if [[ "$http" != 204 && "$http" != 404 ]] && ! grep -q 'Reference does not exist' "$work/body"; then
-        die "deleted the release $tag but not its tag, which must be deleted by hand: $(why)"
-      fi
-    fi
+    if [[ -n "$before" ]]; then delete_tag "$before"; fi
     deleted=$((deleted + 1))
     pruned="$(jq -c --arg tag "$tag" '. + [$tag] | unique' <<< "$pruned")"
     echo "release-store prune: deleted $tag, $kind since $since"

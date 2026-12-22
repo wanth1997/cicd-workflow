@@ -61,7 +61,7 @@ outputs:
     description: "put, get: one line of JSON, file name to sha256."
     value: ${{ steps.store.outputs.sha256 }}
   pruned:
-    description: "prune: JSON array of the tags deleted, or with dry-run the tags that would be."
+    description: "prune: JSON array of the tags whose release was deleted, or with dry-run would be."
     value: ${{ steps.store.outputs.pruned }}
 
 runs:

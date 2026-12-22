@@ -464,6 +464,10 @@ jobs:
     needs: pick
     permissions:
       contents: write
+    # The same group as the prune of this prefix (see prune below).
+    concurrency:
+      group: release-store-rc
+      queue: max
     steps:
       - uses: actions/checkout@v6
       - run: ./scripts/build-release.sh   # writes dist/app.tar.gz
@@ -512,7 +516,7 @@ jobs:
 ```
 
 ```yaml
-# prune.yml: one step for each prefix, each with its own number of days.
+# prune.yml: one job for each prefix, each with its own group and number of days.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -521,6 +525,9 @@ jobs:
     runs-on: pool-ubuntu-light
     permissions:
       contents: write
+    concurrency:
+      group: release-store-rc
+      queue: max
     steps:
       - uses: wanth1997/cicd-workflow/.github/actions/release-store@<full commit SHA>
         with:
@@ -532,8 +539,9 @@ jobs:
 ### `put`
 
 It uploads into a draft and publishes the draft when every file is there and
-GitHub reports the size and sha256 that were sent. `get` cannot see a draft, so
-it never gets part of an upload. When a step fails, it deletes its draft; one
+GitHub reports the size and sha256 that were sent. When GitHub reports no
+sha256, `put` downloads the file from the draft and compares that. `get` cannot
+see a draft, so it never gets part of an upload. When a step fails, it deletes its draft; one
 left by a killed runner is deleted by `prune`.
 
 A tag that is already published is never changed:
@@ -572,7 +580,8 @@ that was built is in the release text and in the `rc-` tag's name. With
 
 It downloads to a temporary directory, compares every file with `sha256`, and
 moves the files to `dest` only when all of them match. After a failure none of
-them is in `dest`. A file that is already in `dest` fails the step.
+them is in `dest`. A file that is already in `dest` fails the step, and so does
+a tag that belongs to a full release.
 
 `sha256` must come from the run that built the files, by a way that does not
 pass through the release: a workflow input, or a job output in the same run.
@@ -583,7 +592,7 @@ An empty `sha256` fails the step, so an expression that turned out empty does
 not switch the check off. `unverified: "true"` downloads without it and warns:
 
 - It proves that each file is complete and is what GitHub stores under that tag
-  now (compared with the digest GitHub reports, when it reports one).
+  now, by the digest GitHub reports. When it reports none, the step fails.
 - It does not prove who put the file there or that it is the one that was
   built. Anyone with `contents: write`, and every job with such a token, can
   delete the release and publish another under the same tag. Do not deploy such
@@ -598,10 +607,24 @@ before the first deletion; `dry-run: "true"` stops there.
 - `prefix` is `rc-` or `ci-<workflow>-`. An empty or wider one (`v`, `ci-`)
   fails the step. What follows it must be exactly a commit SHA or a run ID, so
   `ci-soak-` does not touch `ci-soak-long-123`.
-- A release that is not a prerelease is never deleted. This is read again just
-  before each deletion.
+- A release that is not a prerelease is never deleted.
 - A draft that `put` left behind counts from the time in its text. Its tag is
   not deleted. Other drafts are not touched.
+- Each release is read again just before its deletion, by the same rules as the
+  list. One that changed since is skipped with a warning.
+- The list must be complete: more than 100 pages of 100 releases fail the step
+  before anything is deleted, with `dry-run` too.
+- After it deleted a release, it looks at the tag again. When the tag points
+  elsewhere or another release uses it, it keeps the tag and warns. When it
+  cannot find out, it keeps the tag and fails.
+
+GitHub cannot delete a tag on a condition. A release published in the moment
+between that last look and the deletion loses its tag. Therefore give every job
+that puts under a prefix and the job that prunes it the same `concurrency`
+group, as in the examples. The group must have
+[`queue: max`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax):
+without it a job that waits is canceled when the next one arrives. The jobs of
+a group run one at a time, so `put` jobs of one prefix wait for each other too.
 
 ### Inputs and outputs
 
@@ -624,7 +647,7 @@ before the first deletion; `dry-run: "true"` stops there.
 |---|---|---|
 | `tag` | `put`, `get` | the tag |
 | `sha256` | `put`, `get` | one line of JSON: `{"app.tar.gz":"<sha256>"}` |
-| `pruned` | `prune` | JSON array of the tags deleted; with `dry-run`, of those that would be |
+| `pruned` | `prune` | JSON array of the tags whose release was deleted; with `dry-run`, would be |
 
 The runner needs `bash` (3.2 or newer), `curl` (7.58 or newer), `jq` (1.6 or
 newer), `sha256sum` or `shasum`, and the usual `cat`, `cut`, `grep`, `mkdir`,

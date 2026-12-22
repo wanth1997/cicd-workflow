@@ -2,14 +2,14 @@
 # release-store (store.sh): put, get and prune against a stand-in curl that
 # keeps a small GitHub in a JSON file: releases with drafts, files and tags.
 # No network: the stand-in curl is first on PATH.
-# Without an argument the parts run side by side; with one (put, get, prune or
-# rest) only that part runs.
+# Without an argument the parts run side by side; with one (put, get, prune,
+# pages or rest) only that part runs.
 # shellcheck disable=SC2016 # jq programs, not shell variables
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if (($# == 0)); then
   pids=()
-  for part in put get prune rest; do
+  for part in put get prune pages rest; do
     bash "$here/test.sh" "$part" &
     pids+=("$!")
   done
@@ -28,8 +28,9 @@ cat > "$tmp/bin/curl" <<'EOF'
 # Stand-in curl. $FAKE_DIR/state is {visibility, tags: {name: sha}, releases: [...]},
 # each release with assets [{id, name, size, state, digest}]; $FAKE_DIR/blob/<id>
 # is a file's content. $FAKE_DIR/fail has lines "METHOD PATTERN STATUS message":
-# STATUS exitN fails without an answer, lostN does the work first. The script
-# $FAKE_DIR/before runs once, before the request its first line names.
+# STATUS exitN fails without an answer, lostN does the work first. The scripts
+# $FAKE_DIR/before and $FAKE_DIR/after run once, before and after the request
+# their first line names.
 set -euo pipefail
 d="$FAKE_DIR"
 printf '%s\n' "$@" >> "$d/args"
@@ -59,13 +60,16 @@ case "$url" in
 esac
 printf '%s %s\n' "$method" "$path" >> "$d/calls"
 
-if [[ -f "$d/before" ]]; then
-  read -r _ m p < "$d/before"
+hook() { # before|after
+  local m p
+  if [[ ! -f "$d/$1" ]]; then return 0; fi
+  read -r _ m p < "$d/$1"
   if [[ "$method" == "$m" && "$path" == $p ]]; then
-    mv "$d/before" "$d/before.run"
-    bash "$d/before.run"
+    mv "$d/$1" "$d/$1.run"
+    bash "$d/$1.run"
   fi
-fi
+}
+hook before
 
 status=200 link=""
 state() { jq "$@" "$d/state"; }
@@ -156,6 +160,7 @@ esac
   if [[ -f "$d/ratelimit" && "$fault" == 403 ]]; then printf 'x-ratelimit-remaining: 0\r\n'; fi
   printf '\r\n'
 } > "$head"
+hook after
 case "$fault" in lost*) exit "${fault#lost}" ;; esac
 printf '%s' "$status"
 EOF
@@ -291,6 +296,15 @@ test_put() {
     no "a stored file that differs, $damage" "GitHub did not store app.tar.gz as it was sent"
     is "a stored file that differs, $damage" "$(state -c .releases)" '[]'
   done
+  # Without a digest in the answer the draft's file is downloaded and hashed.
+  put FAKE_NO_DIGEST=1 FAKE_DAMAGE=k
+  no "no digest, a stored file of the same size differs" "GitHub did not store app.tar.gz as it was sent"
+  is "no digest, a stored file of the same size differs" "$(state -c '[.releases, .tags]')" '[[],{}]'
+  hasnt "no digest, a stored file of the same size differs" "$calls" '^PATCH'
+  echo "GET /releases/assets/* 502 Bad Gateway" > "$tmp/gh/fail"
+  put FAKE_NO_DIGEST=1
+  no "no digest, the check cannot download" "cannot download app.tar.gz of $rc: HTTP 502"
+  is "no digest, the check cannot download" "$(state -c '[.releases, .tags]')" '[[],{}]'
 
   # The draft cannot be removed either (a killed runner looks the same): get does not see it.
   reset
@@ -465,11 +479,22 @@ test_get() {
   cp "$tmp/kept" "$tmp/gh/state"
   get UNVERIFIED=true
   no "unverified, damaged on the way" "does not match"
+  change '.releases[0].assets[0].digest = null'
+  get UNVERIFIED=true
+  no "unverified, nothing to compare with" "GitHub reports no digest for app.tar.gz"
+  [[ ! -e "$tmp/ws/in" ]] || fail "unverified, nothing to compare with: files stay"
+  cp "$tmp/kept" "$tmp/gh/state"
   printf 'short' > "$tmp/gh/blob/$blob"
   get SHA256="$sums"
   no "a short download" "the download of app.tar.gz of $rc is incomplete"
   [[ ! -e "$tmp/ws/in" ]] || fail "a short download: files stay"
   printf 'the package\n' > "$tmp/gh/blob/$blob"
+  change '.releases[0].prerelease = false'
+  get SHA256="$sums"
+  no "get of a full release" "$rc is not a prerelease"
+  hasnt "get of a full release" "$calls" assets
+  [[ ! -e "$tmp/ws/in" ]] || fail "get of a full release: files stay"
+  cp "$tmp/kept" "$tmp/gh/state"
 
   # The files are checked but cannot be moved to dest: none stays.
   cat > "$tmp/bin/mv" <<'EOF'
@@ -507,13 +532,18 @@ EOF
 
 # --- prune ---------------------------------------------------------------------
 
+# The stand-in's clock is 2026-11-18T03:00:00Z; 30 days before is 2026-10-19T03:00:00Z.
+old=2026-10-01T00:00:00Z
+release() { # ID TAG PUBLISHED [JQ-PATCH]: and its tag
+  change --argjson i "$1" --arg t "$2" --arg p "$3" ".tags[\$t] = \"x\" | .releases += [{id: \$i, tag_name: \$t, draft: false,
+    prerelease: true, created_at: \"2020-01-01T00:00:00Z\", published_at: \$p, body: \"\", assets: []} | ${4:-.}]"
+}
+prune() { store prune PREFIX=ci-soak- DAYS=30 "$@"; }
+hook() { # before|after "METHOD PATTERN" JQ-PATCH: somebody else changes the state then
+  printf '%s\n' "# $2" "jq '$3' '$tmp/gh/state' > '$tmp/gh/s' && mv '$tmp/gh/s' '$tmp/gh/state'" > "$tmp/gh/$1"
+}
+
 test_prune() {
-  # The stand-in's clock is 2026-11-18T03:00:00Z; 30 days before is 2026-10-19T03:00:00Z.
-  release() { # ID TAG PUBLISHED [JQ-PATCH]: and its tag
-    change --argjson i "$1" --arg t "$2" --arg p "$3" ".tags[\$t] = \"x\" | .releases += [{id: \$i, tag_name: \$t, draft: false,
-      prerelease: true, created_at: \"2020-01-01T00:00:00Z\", published_at: \$p, body: \"\", assets: []} | ${4:-.}]"
-  }
-  old=2026-10-01T00:00:00Z
   world() {
     reset
     release 1 ci-soak-100 "$old"
@@ -526,7 +556,6 @@ test_prune() {
     release 9 "rc-$sha_b" "$old" '.prerelease = false'
     release 2 ci-soak-101 2026-10-19T02:59:59Z      # last, so on the last page
   }
-  prune() { store prune PREFIX=ci-soak- DAYS=30 "$@"; }
   ids() { state -c '.releases | map(.id)'; }
   world
   before="$(state -c .)"
@@ -572,10 +601,7 @@ test_prune() {
 
   # Made a full release after the list was read.
   world
-  cat > "$tmp/gh/before" <<EOF
-# GET /releases/2
-jq '(.releases[] | select(.id == 2)).prerelease = false' "$tmp/gh/state" > "$tmp/gh/s" && mv "$tmp/gh/s" "$tmp/gh/state"
-EOF
+  hook before "GET /releases/2" '(.releases[] | select(.id == 2)).prerelease = false'
   prune
   ok "made a full release meanwhile"
   is "made a full release meanwhile" "$(got pruned)" '["ci-soak-100"]'
@@ -593,6 +619,78 @@ EOF
   ok "prune drafts"
   is "prune drafts" "$(ids)" '[1,3,4]'
   is "prune drafts keeps the tag" "$(state -c '.tags | keys')" '["ci-soak-100"]'
+  reset
+  draft 2 "release-store created=$old run=1 commit=x"
+  prune
+  ok "a draft and a tag without a release"
+  is "a draft and a tag without a release" "$(state -c '[.releases, (.tags | keys)]')" '[[],["ci-soak-100"]]'
+
+  # What the list said no longer holds when the turn comes: every rule counts again.
+  meanwhile() { # CASE JQ-PATCH-OF-RELEASE-2
+    hook before "GET /releases/2" "(.releases[] | select(.id == 2)) |= ($2)"
+    prune
+    ok "$1 meanwhile"
+    is "$1 meanwhile" "$(ids)" '[2]'
+    is "$1 meanwhile" "$(got pruned)" '[]'
+    has "$1 meanwhile" "$out" "ci-soak-100 changed after the list was read; it was not deleted"
+    hasnt "$1 meanwhile" "$calls" '^DELETE'
+  }
+  for edit in "notes by hand" "release-store created=2026-11-18T00:00:00Z run=1 commit=x"; do
+    reset
+    draft 2 "release-store created=$old run=1 commit=x"
+    meanwhile "draft text '$edit'" ".body = \"$edit\""
+  done
+  reset
+  draft 2 "release-store created=$old run=1 commit=x"
+  meanwhile "draft published" '.draft = false | .published_at = "2026-11-18T02:00:00Z"'
+  for edit in '.published_at = "2026-11-18T02:00:00Z"' '.tag_name = "v1.0.0"' '.tag_name = "ci-soak-101"'; do
+    reset
+    release 2 ci-soak-100 "$old"
+    meanwhile "$edit" "$edit"
+  done
+
+  # The tag is used again between the two deletions, or that cannot be told: it stays.
+  between() { # CASE JQ-PATCH WARNING
+    reset
+    release 1 ci-soak-100 "$old"
+    release 2 ci-soak-101 "$old"
+    hook after "DELETE /releases/1" "$2"
+    prune
+    ok "$1 in between"
+    is "$1 in between" "$(state -c '.tags | keys')" '["ci-soak-100"]'
+    is "$1 in between" "$(got pruned)" '["ci-soak-100","ci-soak-101"]'
+    has "$1 in between" "$out" "$3"
+  }
+  new='{id: 9, tag_name: "ci-soak-100", draft: false, prerelease: false, assets: []}'
+  between "a full release" ".releases += [$new]" "but kept its tag: another release uses it now"
+  is "a full release in between" "$(ids)" '[9]'
+  between "a new prerelease" ".releases += [$new | .prerelease = true]" "but kept its tag: another release uses it now"
+  between "a moved tag" '.tags["ci-soak-100"] = "y"' "but kept its tag: it points elsewhere now"
+  reset
+  release 1 ci-soak-100 "$old"
+  change 'del(.tags["ci-soak-100"])'
+  hook after "DELETE /releases/1" '.tags["ci-soak-100"] = "y"'
+  prune
+  ok "a new tag in between"
+  is "a new tag in between" "$(state -c .tags)" '{"ci-soak-100":"y"}'
+  for fault in "GET /git/ref/*" "GET /releases/tags/*"; do
+    for answer in "500 oops" exit28; do
+      reset
+      release 1 ci-soak-100 "$old"
+      printf '%s\n' "# DELETE /releases/1" "echo '$fault $answer' > '$tmp/gh/fail'" > "$tmp/gh/after"
+      prune
+      no "$fault $answer in between" "deleted the release ci-soak-100 but kept its tag"
+      is "$fault $answer in between" "$(state -c .tags)" '{"ci-soak-100":"x"}'
+      hasnt "$fault $answer in between" "$calls" '^DELETE /git'
+    done
+  done
+  reset
+  release 1 ci-soak-100 "$old"
+  echo "GET /git/ref/* 500 oops" > "$tmp/gh/fail"
+  prune
+  no "the tag cannot be read" "cannot look up the tag ci-soak-100"
+  is "the tag cannot be read" "$(ids)" '[1]'
+  rm "$tmp/gh/fail"
 
   world
   for bad in "" v r rc ci ci- "rc-a" "ci-soak" "ci-*-" " ci-soak-" "ci-soak-/" .; do
@@ -614,6 +712,27 @@ EOF
   no "a page is missing" "cannot read the releases: HTTP 502"
   rm "$tmp/gh/fail"
   is "refusals delete nothing" "$(ids)" '[1,3,4,5,6,7,8,9,2]'
+}
+
+# --- a list longer than the 100 pages that are read ----------------------------
+
+test_pages() {
+  reset
+  release 1 ci-soak-100 "$old"
+  change '.releases += [range(99) | {id: (. + 10), tag_name: "v\(.)", draft: false, prerelease: false,
+    published_at: "2026-11-18T00:00:00Z", assets: []}]'
+  release 2 ci-soak-101 "$old"
+  before="$(state -c .)"
+  for dry in true false; do
+    prune FAKE_PAGE=1 DRY_RUN="$dry"
+    no "101 pages, dry-run $dry" "more than 100 pages"
+    hasnt "101 pages, dry-run $dry" "$calls" '^DELETE'
+    unchanged "101 pages, dry-run $dry" "$before"
+  done
+  change 'del(.releases[1])'
+  prune FAKE_PAGE=1
+  ok "100 pages"
+  is "100 pages" "$(got pruned)" '["ci-soak-100","ci-soak-101"]'
 }
 
 # --- the rest ------------------------------------------------------------------
@@ -645,7 +764,7 @@ test_rest() {
 }
 
 case "$1" in
-  put | get | prune | rest) "test_$1" ;;
+  put | get | prune | pages | rest) "test_$1" ;;
   *) fail "unknown part $1" ;;
 esac
 echo "release-store $1: $cases cases ok"
