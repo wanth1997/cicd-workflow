@@ -6,7 +6,7 @@ Start with the public repository policy before contributing. To adopt a workflow
 
 | Document | Use |
 |---|---|
-| [Repository README](../README.md) | Choose a release tag and configure or test the runner-pool actions. |
+| [Repository README](../README.md) | Choose a release tag, and configure or test the runner-pool actions and `release-store`. |
 | [Public repository policy](public-repo-policy.md) | Check which files and values may be committed to this public repository. |
 | [Service contract](service-contract.md) | Identify what the caller supplies, how shared inputs work, and when Telegram sends a message. |
 | [Service onboarding cookbook](service-onboarding-cookbook.md) | Prepare service scripts and manifests, select caller wrappers, and verify each rollout stage. |
