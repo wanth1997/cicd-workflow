@@ -15,8 +15,10 @@ Deploy Staging and Production Preflight consume an existing release artifact
 and produce evidence for that release. See the [workflow references](docs/README.md#reusable-workflows).
 
 The [pool actions](#pool-actions) select a runner and report job memory use.
+[`release-store`](#release-store) hands files from one run to another through a
+GitHub prerelease instead of an artifact.
 This repository's [own CI](.github/workflows/ci.yml) parses workflow and action
-YAML, tests both pool actions, scans tracked files for public-safety issues,
+YAML, tests the three actions, scans tracked files for public-safety issues,
 and checks Markdown link paths on PRs to `main` and manual runs.
 
 ## Optional Telegram Notifications
@@ -434,6 +436,232 @@ names. The schema's `$id` was also replaced. The test checks that
 its patterns match the schema copy. Copy the files again from the source
 at each release that follows a format change, and record the new SHA here.
 
+## Release Store
+
+`release-store` hands files from one run to another, on any host, through a
+GitHub Release in the caller's own repository: a release candidate for the
+deploy, the proof of a deploy, a file for people to download. It takes the
+place of `upload-artifact` and `download-artifact`. The release is always a
+prerelease, so it never becomes the repository's latest release.
+
+| tag | use |
+|---|---|
+| `rc-<sha>` | the build of one commit (the full 40-character SHA) |
+| `ci-<workflow>-<run_id>` | the files of one run; `<workflow>` is letters and digits, joined by single `.`, `_` or `-` |
+
+Any other tag fails the step, so the action cannot touch a version tag.
+
+### Usage
+
+Give only the job that needs it the write permission. `put` and `prune` need
+`contents: write`; `get` needs `contents: read`.
+
+```yaml
+# The run that builds.
+jobs:
+  build:
+    runs-on: ${{ fromJSON(needs.pick.outputs.runs_on_heavy) }}
+    needs: pick
+    permissions:
+      contents: write
+    # The same group as the prune of this prefix (see prune below).
+    concurrency:
+      group: release-store-rc
+      queue: max
+    steps:
+      - uses: actions/checkout@v6
+      - run: ./scripts/build-release.sh   # writes dist/app.tar.gz
+      - id: put
+        uses: wanth1997/cicd-workflow/.github/actions/release-store@<full commit SHA>
+        with:
+          action: put
+          tag: rc-${{ github.sha }}
+          files: |
+            dist/app.tar.gz
+            dist/manifest.json
+      # Pass both on to the other run, here as inputs of its workflow.
+      # Dispatching needs a token with actions: write.
+      - env:
+          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+          TAG: ${{ steps.put.outputs.tag }}
+          SHA256: ${{ steps.put.outputs.sha256 }}
+        run: |
+          jq -n --arg ref "$GITHUB_REF_NAME" --arg tag "$TAG" --arg sha256 "$SHA256" \
+            '{ref: $ref, inputs: {tag: $tag, sha256: $sha256}}' |
+            curl --fail --silent --show-error --request POST --data @- \
+              --header @<(printf 'Authorization: Bearer %s\n' "$GH_TOKEN") \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/dispatches"
+```
+
+```yaml
+# deploy.yml, another run, maybe on another host.
+on:
+  workflow_dispatch:
+    inputs:
+      tag: { required: true, type: string }
+      sha256: { required: true, type: string }
+jobs:
+  deploy:
+    runs-on: [self-hosted, example-deploy]
+    permissions:
+      contents: read
+    steps:
+      - uses: wanth1997/cicd-workflow/.github/actions/release-store@<full commit SHA>
+        with:
+          action: get
+          tag: ${{ inputs.tag }}
+          sha256: ${{ inputs.sha256 }}
+          dest: release
+      - run: ls -l release
+```
+
+```yaml
+# prune.yml: one job for each prefix, each with its own group and number of days.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+jobs:
+  prune:
+    runs-on: pool-ubuntu-light
+    permissions:
+      contents: write
+    concurrency:
+      group: release-store-rc
+      queue: max
+    steps:
+      - uses: wanth1997/cicd-workflow/.github/actions/release-store@<full commit SHA>
+        with:
+          action: prune
+          prefix: rc-
+          days: "30"
+```
+
+### `put`
+
+It uploads into a draft and publishes the draft when every file is there and
+GitHub reports the size and sha256 that were sent. When GitHub reports no
+sha256, `put` downloads the file from the draft and compares that. `get` cannot
+see a draft, so it never gets part of an upload. When a step fails, it deletes its draft; one
+left by a killed runner is deleted by `prune`.
+
+A tag that is already published is never changed:
+
+- The same file names with the same sha256: the step succeeds with the same
+  outputs. A job can be run again after it published.
+- Anything else fails and names the files that differ. A build that gives other
+  bytes each time cannot be put twice under one tag. Delete the old release
+  first (`gh release delete <tag> --cleanup-tag`) or make the build
+  reproducible.
+- The proof of a deploy is a file of another run: put it under its own
+  `ci-<workflow>-<run_id>` tag, not into the `rc-` release.
+
+It also fails when the tag exists on another commit or belongs to a full
+release.
+
+A file must be under 2 GiB, not empty, and have a name GitHub keeps: letters,
+digits, `.`, `_` and `-`, starting with a letter, digit or `_` and not ending
+with `.`. This is checked before the first request.
+
+In a public repository anyone can download the files, so `put` fails there
+unless `allow-public` is `true`. Never put a secret into a release: everybody
+who can read the repository can read it.
+
+A new tag points to the commit in an `rc-` tag, or to `GITHUB_SHA`. GitHub
+refuses that with 403 or 404 when the commit's files under
+`.github/workflows/` differ from the default branch's, and
+[`GITHUB_TOKEN` cannot be given the permission](https://docs.github.com/en/rest/releases/releases#create-a-release).
+This also happens to an older commit once a workflow change is merged after it.
+Set `target: ${{ github.event.repository.default_branch }}` where that can
+happen. The tag then points to that branch's commit of the moment; the commit
+that was built is in the release text and in the `rc-` tag's name. With
+`target` set, the commit of an existing tag is not checked.
+
+### `get`
+
+It downloads to a temporary directory, compares every file with `sha256`, and
+moves the files to `dest` only when all of them match. After a failure none of
+them is in `dest`. A file that is already in `dest` fails the step, and so does
+a tag that belongs to a full release.
+
+`sha256` must come from the run that built the files, by a way that does not
+pass through the release: a workflow input, or a job output in the same run.
+Then a match proves that the files are the ones that run put, whoever has
+written to the release since.
+
+An empty `sha256` fails the step, so an expression that turned out empty does
+not switch the check off. `unverified: "true"` downloads without it and warns:
+
+- It proves that each file is complete and is what GitHub stores under that tag
+  now, by the digest GitHub reports. When it reports none, the step fails.
+- It does not prove who put the file there or that it is the one that was
+  built. Anyone with `contents: write`, and every job with such a token, can
+  delete the release and publish another under the same tag. Do not deploy such
+  a file.
+
+### `prune`
+
+It deletes the prereleases with the given prefix that were published more than
+`days` days ago by GitHub's clock, and their tags. It prints the whole list
+before the first deletion; `dry-run: "true"` stops there.
+
+- `prefix` is `rc-` or `ci-<workflow>-`. An empty or wider one (`v`, `ci-`)
+  fails the step. What follows it must be exactly a commit SHA or a run ID, so
+  `ci-soak-` does not touch `ci-soak-long-123`.
+- A release that is not a prerelease is never deleted.
+- A draft that `put` left behind counts from the time in its text. Its tag is
+  not deleted. Other drafts are not touched.
+- Each release is read again just before its deletion, by the same rules as the
+  list. One that changed since is skipped with a warning.
+- The list must be complete: more than 100 pages of 100 releases fail the step
+  before anything is deleted, with `dry-run` too.
+- After it deleted a release, it looks at the tag again. When the tag points
+  elsewhere or another release uses it, it keeps the tag and warns. When it
+  cannot find out, it keeps the tag and fails.
+
+GitHub cannot delete a tag on a condition. A release published in the moment
+between that last look and the deletion loses its tag. Therefore give every job
+that puts under a prefix and the job that prunes it the same `concurrency`
+group, as in the examples. The group must have
+[`queue: max`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax):
+without it a job that waits is canceled when the next one arrives. The jobs of
+a group run one at a time, so `put` jobs of one prefix wait for each other too.
+
+### Inputs and outputs
+
+| input | used by | default | meaning |
+|---|---|---|---|
+| `action` | all | none, required | `put`, `get` or `prune` |
+| `token` | all | `github.token` | token for the caller's repository |
+| `tag` | `put`, `get` | none, required | `rc-<sha>` or `ci-<workflow>-<run_id>` |
+| `files` | `put`, `get` | empty | `put`: paths, one per line, no patterns. `get`: file names, one per line; empty is all in `sha256`, or all in the release with `unverified` |
+| `target` | `put` | the commit | commit or branch a new tag points to |
+| `allow-public` | `put` | `false` | `true`: upload although anyone can download |
+| `sha256` | `get` | empty | JSON object of file name to sha256, as `put` outputs it |
+| `unverified` | `get` | `false` | `true`: download without `sha256` |
+| `dest` | `get` | `.` | directory for the files, created when missing |
+| `prefix` | `prune` | none, required | `rc-` or `ci-<workflow>-` |
+| `days` | `prune` | none, required | 1 to 9999 |
+| `dry-run` | `prune` | `false` | `true`: list only |
+
+| output | from | meaning |
+|---|---|---|
+| `tag` | `put`, `get` | the tag |
+| `sha256` | `put`, `get` | one line of JSON: `{"app.tar.gz":"<sha256>"}` |
+| `pruned` | `prune` | JSON array of the tags whose release was deleted; with `dry-run`, would be |
+
+The runner needs `bash` (3.2 or newer), `curl` (7.58 or newer), `jq` (1.6 or
+newer), `sha256sum` or `shasum`, and the usual `cat`, `cut`, `grep`, `mkdir`,
+`mktemp`, `mv`, `rm`, `sed`, `tail`, `tr` and `wc`. It does not need `gh`. `get`
+needs free space for the files in `RUNNER_TEMP`.
+
+Inputs reach the script as environment variables, never as shell text. The
+token reaches `curl` only on stdin; it is not in the arguments, the log or the
+outputs. A failure is an error annotation and a job summary line with the
+cause: the missing permission, the tag that exists, the sha256 that differs.
+
+`bash .github/actions/release-store/test.sh` runs all of this against a
+stand-in `curl`; it makes no network request.
+
 ## Non-Goals
 
 Each service owns remote SSH staging and production deployment. The
@@ -455,4 +683,16 @@ Pin reusable workflows to a release tag that includes the inputs your caller use
 uses: wanth1997/cicd-workflow/.github/workflows/pr-ci-node-python.yml@v0.14.0
 ```
 
-Pin the two [pool actions](#pool-actions) to the release's full 40-character commit SHA.
+Pin the actions ([pool actions](#pool-actions), [`release-store`](#release-store))
+to the release's full 40-character commit SHA.
+
+### v0.20.0
+
+- `pool-pick` never picks a GitHub-hosted runner: the jobs run on the pool,
+  wait there, or the step fails. Mode `github` is removed and fails the step;
+  `github-heavy`, `github-light` and `max-backlog` are ignored with a warning.
+  Before moving the pin, give the required check the `if: always()` job
+  described under [`pool-pick`](#pool-pick), because GitHub counts a skipped
+  required check as passed.
+- New action [`release-store`](#release-store): `put`, `get` and `prune` files
+  in a prerelease of the caller's own repository.

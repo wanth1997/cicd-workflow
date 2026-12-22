@@ -41,12 +41,13 @@ jobs:
             end
           '
 
-      - name: Test pool actions
+      - name: Test actions
         run: |
           set -euo pipefail
-          shellcheck .github/actions/*/test.sh
+          shellcheck .github/actions/*/*.sh
           bash .github/actions/pool-pick/test.sh
           bash .github/actions/pool-evidence/test.sh
+          bash .github/actions/release-store/test.sh
 
       - name: Check public safety boundary
         run: |
