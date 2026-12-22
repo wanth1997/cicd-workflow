@@ -43,7 +43,17 @@ the other jobs read its outputs with `fromJSON`:
 ```yaml
 jobs:
   pick:
-    runs-on: pool-ubuntu-light
+    # A run that must not reach the pool asks for pool-refused, which no runner has.
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request_target'
+      || (startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository)
+      || (github.event_name == 'workflow_run'
+      && (github.event.repository.visibility != 'private'
+      || github.event.workflow_run.head_repository.full_name != github.repository))
+      || github.actor == 'dependabot[bot]' || github.triggering_actor == 'dependabot[bot]'
+      || (github.event.repository.visibility != 'private' && github.event.repository.visibility != 'internal'))
+      && 'pool-refused' || 'pool-ubuntu-light' }}
     outputs:
       runs_on_heavy: ${{ steps.pick.outputs.runs_on_heavy }}
       runs_on_light: ${{ steps.pick.outputs.runs_on_light }}
@@ -68,20 +78,29 @@ skipped required check as passed. Make the required check a job with
 `if: always()` that fails unless `needs.pick.result` and the results of the
 jobs it covers are `success`.
 
-The action runs after its own job has started, so rule 1 does not keep
-untrusted code off the runner of the pick job. Restrict that with the runner
-group's repository access and the `runs-on` of the pick job.
+Trust is decided twice. The `runs-on` of the pick job is the first layer: it
+is evaluated before a runner is assigned, so an untrusted run asks for the
+label `pool-refused` and reaches no runner. Never give a runner that label.
+The job stays queued until GitHub fails it. Do not use `if:` for this, because
+a skipped required check counts as passed. The action's own check, rule 1, is
+the second layer: it runs when the pick job has already started, so it cannot
+replace the first. Give every job that can start without a successful pick,
+such as the `if: always()` check above, the same `runs-on` condition: without
+it that job reaches the pool on an untrusted run too. List only the
+repositories that need the pool in the runner group.
 
-The action validates its inputs first. An unknown mode fails the step, and so
-does `github`, which was removed. For valid inputs it applies these rules in
-order.
+The action warns about every deprecated input that is set, then validates its
+inputs. An unknown mode fails the step, and so does `github`, which was
+removed. For valid inputs it applies these rules in order.
 
 1. An untrusted run fails the step, whatever the mode, with no lookup: a
    `pull_request*` run whose head repository is not this repository (or is
    unknown), a `workflow_run` run whose triggering run's head repository is
-   not this repository (or is unknown), the event `pull_request_target`, an
-   actor or triggering actor `dependabot[bot]`, a public repository, and a
-   repository whose visibility is unknown.
+   not this repository (or is unknown), a `workflow_run` run in a repository
+   that is not private (`internal` is enough for the other events only), the
+   event `pull_request_target`, an actor or triggering actor
+   `dependabot[bot]`, a public repository, and a repository whose visibility
+   is unknown.
 2. An empty or invalid `runner-group-id` fails the step, with no lookup.
 3. A status it cannot read fails the step, fixed modes too: an empty token, a
    failed request or a non-2xx answer, JSON it cannot read, a `v` other than
@@ -145,9 +164,9 @@ order.
 7. Waiting. A host can serve the run when it lists this repository and has a
    configured slot of every requested class; `classes.heavy.slots` of 0 still
    counts, because an `xl` job may borrow the heavy slots for a while.
-   `auto` and `pool` with no candidate: the jobs wait on `prefer` if it can
-   serve the run, otherwise on the first of `hosts` that can; hosts with a
-   heavy slot now come before those without. A warning names each host's
+   `auto` and `pool` with no candidate: the jobs wait on `prefer` whenever it
+   can serve the run, also while its heavy slots are 0, otherwise on the first
+   of `hosts` that can. A warning names each host's
    reason (offline and for how long, paused, held, draining, repo not in
    repos, no slot of a class). A host id as `mode` is fixed: the jobs wait on
    that host even when it is offline, paused, held or draining, and a warning
@@ -223,7 +242,7 @@ it, "Re-run all jobs" picks again.
 | `runner-group-id` | none, required | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID fails the step. |
 | `pr-head-repo` | `github.event.pull_request.head.repo.full_name` | head repository of a pull request |
 | `workflow-run-head-repo` | `github.event.workflow_run.head_repository.full_name` | head repository of the run that triggered a `workflow_run` run |
-| `repository-visibility` | `github.event.repository.visibility` | `private` and `internal` are trusted; anything else fails the step |
+| `repository-visibility` | `github.event.repository.visibility` | `private` is trusted, `internal` too except for a `workflow_run` run; anything else fails the step |
 
 | output | meaning |
 |---|---|
@@ -244,7 +263,17 @@ as long on `ubuntu` as on `win`:
 ```yaml
 jobs:
   pick:
-    runs-on: pool-ubuntu-light
+    # A run that must not reach the pool asks for pool-refused, which no runner has.
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request_target'
+      || (startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository)
+      || (github.event_name == 'workflow_run'
+      && (github.event.repository.visibility != 'private'
+      || github.event.workflow_run.head_repository.full_name != github.repository))
+      || github.actor == 'dependabot[bot]' || github.triggering_actor == 'dependabot[bot]'
+      || (github.event.repository.visibility != 'private' && github.event.repository.visibility != 'internal'))
+      && 'pool-refused' || 'pool-ubuntu-light' }}
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
       runs_on_heavy: ${{ steps.pick.outputs.runs_on_heavy }}
@@ -287,7 +316,17 @@ offline or stops accepting):
 ```yaml
 jobs:
   pick:
-    runs-on: pool-ubuntu-light
+    # A run that must not reach the pool asks for pool-refused, which no runner has.
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request_target'
+      || (startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository)
+      || (github.event_name == 'workflow_run'
+      && (github.event.repository.visibility != 'private'
+      || github.event.workflow_run.head_repository.full_name != github.repository))
+      || github.actor == 'dependabot[bot]' || github.triggering_actor == 'dependabot[bot]'
+      || (github.event.repository.visibility != 'private' && github.event.repository.visibility != 'internal'))
+      && 'pool-refused' || 'pool-ubuntu-light' }}
     outputs:
       runs_on_heavy_jobs: ${{ steps.pick.outputs.runs_on_heavy_jobs }}
       heavy_runners: ${{ steps.pick.outputs.heavy_runners }}
@@ -319,8 +358,9 @@ jobs:
 The step writes the pick line `pool-pick: <mode> picks <runner>: <reason>`
 whole into a notice (a warning when the jobs wait for a host that is not
 ready) and into the job summary; reports read it from the annotation. A
-refusal is the error `pool-pick: <mode> fails: <reason>` in the same places;
-an invalid input is an error annotation alone. One
+refusal is the error `pool-pick: <mode> fails: <reason>` in the same places.
+An invalid input, the removed mode `github` included, is an error that names
+the input, also in both places. One
 `pool-pick detail:` log line per host shows its state, status age and slots.
 
 The token needs read access to the status repository's Actions variables,

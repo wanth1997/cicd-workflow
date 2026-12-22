@@ -78,11 +78,11 @@ inputs:
     required: false
     default: ${{ github.event.pull_request.head.repo.full_name }}
   workflow-run-head-repo:
-    description: "Head repository (owner/name) of the run that triggered a workflow_run run. Another repository, or none, fails the step."
+    description: "Head repository (owner/name) of the run that triggered a workflow_run run. Another repository, or none, fails the step, and so does a workflow_run run in a repository that is not private."
     required: false
     default: ${{ github.event.workflow_run.head_repository.full_name }}
   repository-visibility:
-    description: "private, internal or public. Anything else counts as public and fails the step."
+    description: "private, internal or public. Public or anything else fails the step; internal fails a workflow_run run."
     required: false
     default: ${{ github.event.repository.visibility }}
 

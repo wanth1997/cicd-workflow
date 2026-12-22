@@ -8,12 +8,13 @@ Rules, in order:
 
 1. An untrusted run fails the step: a pull_request* run whose head repo is
    not this repository, a workflow_run run whose triggering run's head repo
-   is not this repository, the event pull_request_target, an actor or
-   triggering actor dependabot[bot], a public repository (or one whose
-   visibility is unknown).
+   is not this repository or whose repository is not private (internal is not
+   enough), the event pull_request_target, an actor or triggering actor
+   dependabot[bot], a public repository (or one whose visibility is unknown).
 2. Mode github was removed: it fails the step, as an unknown mode does,
    before rule 1. The inputs github-heavy, github-light and max-backlog are
-   ignored with a warning, whatever they hold.
+   ignored, whatever they hold, with one warning each before any input is
+   checked.
 3. A status that cannot be read fails the step, fixed modes included: no
    token, a failed request, JSON it cannot read, a `v` it does not know.
 4. A runner of this repository or of its runner group (runner-group-id)
@@ -55,8 +56,8 @@ Rules, in order:
 7. Waiting. A host can serve the run when it lists this repository and has a
    slot of every class but heavy (0 heavy slots: an xl job borrows them).
    auto and pool (the same since github went) with no candidate: the jobs
-   wait, with a warning, on `prefer`, else the first of `hosts`, among the
-   hosts that serve the run with a heavy slot, then among those without. A
+   wait, with a warning, on `prefer` when it can serve the run, else on the
+   first of `hosts` that can. A
    host id is fixed: a stale or not accepting host is still picked, with a
    warning. No host that can serve the run: the jobs would never start, so
    the step fails, with each host's reason.
@@ -203,6 +204,12 @@ def read_slowdown(text, hosts):
     return {h: factors.get(h, decimal.Decimal("1.0")) for h in hosts}, warnings
 
 
+def deprecated_warnings():
+    """One warning for each deprecated input that is set; it never holds the value."""
+    return [f"{name} is ignored and will be removed: {why}; delete the input"
+            for name, variable, why in IGNORED_INPUTS if env(variable)]
+
+
 def read_inputs():
     raw_mode = env("POOL_MODE") or "auto"
     hosts = split_list(env("POOL_HOSTS") or "win,ubuntu")
@@ -228,8 +235,6 @@ def read_inputs():
     if fill not in FILLS:
         raise InputError("fill must be unset, spread or prefer")
     slowdown, warnings = read_slowdown(env("POOL_SLOWDOWN"), hosts)
-    warnings += [f"{name} is ignored and will be removed: {why}; delete the input"
-                 for name, variable, why in IGNORED_INPUTS if env(variable)]
     heavy_jobs = env("POOL_HEAVY_JOBS") or "1"
     if not re.fullmatch(r"[1-9][0-9]{0,5}", heavy_jobs):
         raise InputError("heavy-jobs must be empty or a positive integer")
@@ -295,6 +300,8 @@ def untrusted_reason(cfg):
         if visibility == "public":
             return "untrusted run: the repository is public"
         return "untrusted run: the repository visibility is unknown (treated as public)"
+    if event == "workflow_run" and visibility != "private":
+        return f"untrusted run: event workflow_run in a repository that is {visibility}, not private"
     return None
 
 
@@ -590,7 +597,7 @@ def host_problems(h, cfg):
 
 
 def eligible(h, cfg):
-    """Has slots for this repository's jobs now: listed, with every class."""
+    """Has slots for this repository's jobs now (rule 5): listed, with every class."""
     return h["listed"] and all(h["slots"][c] > 0 for c in cfg["classes"])
 
 
@@ -801,7 +808,7 @@ def decide(cfg, hosts):
     usable = [h for h in hosts if serves(h, cfg)]
     if not usable:
         raise Refused(f"no pool host serves the run: {describe(hosts, cfg)}", hosts)
-    best = order(usable, lambda h: not eligible(h, cfg), cfg)[0]
+    best = order(usable, lambda h: 0, cfg)[0]
     return best["host"], (f"no pool host is accepting ({describe(hosts, cfg)}): "
                           f"waits on {best['host']}"), True, None
 
@@ -934,14 +941,21 @@ def report(kind, line, details):
     append("GITHUB_STEP_SUMMARY", "".join(f"    {s}\n" for s in [line] + details) + "\n")
 
 
+def warn_each(warnings):
+    for warning in warnings:
+        print(f"::warning title=pool-pick::{escape_data(one_line(warning))}")
+
+
 def main():
+    # Before any input is checked: a run that then fails still names every old input.
+    warn_each(deprecated_warnings())
     try:
         cfg = read_inputs()
     except InputError as exc:
         print(f"::error title=pool-pick::{escape_data(one_line(exc))}")
+        append("GITHUB_STEP_SUMMARY", f"    pool-pick: {one_line(exc)}\n\n")
         return 1
-    for warning in cfg["warnings"]:
-        print(f"::warning title=pool-pick::{escape_data(one_line(warning))}")
+    warn_each(cfg["warnings"])
     try:
         runner, reason, warn, hosts, lane, light_on, split_runners = pick(cfg)
     except Refused as exc:
