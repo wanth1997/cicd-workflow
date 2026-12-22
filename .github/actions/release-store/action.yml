@@ -1,0 +1,85 @@
+name: release-store
+description: >-
+  Hand files from one run to another through a prerelease in the caller's own
+  repository: put publishes files under a tag, get downloads and checks them,
+  prune deletes old ones. See README.md.
+
+inputs:
+  action:
+    description: "put, get or prune."
+    required: true
+  token:
+    description: "Token for the caller's repository. put and prune need contents: write, get needs contents: read."
+    required: false
+    default: ${{ github.token }}
+  tag:
+    description: "put, get: rc-<40-character commit SHA> or ci-<workflow>-<run id>. Anything else fails the step."
+    required: false
+    default: ""
+  files:
+    description: "put: the files to upload, one path per line (no patterns). get: the names to download, one per line; empty is every name in sha256, or every file of the release with unverified."
+    required: false
+    default: ""
+  target:
+    description: "put: the commit or branch a new tag points to. Empty: the commit in an rc tag, otherwise GITHUB_SHA. Set it to the default branch when the commit's workflow files differ from that branch's (README)."
+    required: false
+    default: ""
+  allow-public:
+    description: "put: true uploads from a repository that is not private or internal, where anyone can download the files. Empty or false fails the step there."
+    required: false
+    default: ""
+  sha256:
+    description: "get: the expected digests, a JSON object of file name to sha256 (put's output sha256). Empty fails the step unless unverified is true."
+    required: false
+    default: ""
+  unverified:
+    description: "get: true downloads without expected digests. README says what that does not prove."
+    required: false
+    default: ""
+  dest:
+    description: "get: the directory the files go to, created when missing. A file that is already there fails the step."
+    required: false
+    default: "."
+  prefix:
+    description: "prune: rc- or ci-<workflow>-. Anything wider fails the step."
+    required: false
+    default: ""
+  days:
+    description: "prune: delete what was published more than this many days ago (1 to 9999)."
+    required: false
+    default: ""
+  dry-run:
+    description: "prune: true lists what would be deleted and deletes nothing."
+    required: false
+    default: ""
+
+outputs:
+  tag:
+    description: "put, get: the tag."
+    value: ${{ steps.store.outputs.tag }}
+  sha256:
+    description: "put, get: one line of JSON, file name to sha256."
+    value: ${{ steps.store.outputs.sha256 }}
+  pruned:
+    description: "prune: JSON array of the tags deleted, or with dry-run the tags that would be."
+    value: ${{ steps.store.outputs.pruned }}
+
+runs:
+  using: composite
+  steps:
+    - id: store
+      shell: bash
+      env:
+        RELEASE_STORE_ACTION: ${{ inputs.action }}
+        RELEASE_STORE_TOKEN: ${{ inputs.token }}
+        RELEASE_STORE_TAG: ${{ inputs.tag }}
+        RELEASE_STORE_FILES: ${{ inputs.files }}
+        RELEASE_STORE_TARGET: ${{ inputs.target }}
+        RELEASE_STORE_ALLOW_PUBLIC: ${{ inputs.allow-public }}
+        RELEASE_STORE_SHA256: ${{ inputs.sha256 }}
+        RELEASE_STORE_UNVERIFIED: ${{ inputs.unverified }}
+        RELEASE_STORE_DEST: ${{ inputs.dest }}
+        RELEASE_STORE_PREFIX: ${{ inputs.prefix }}
+        RELEASE_STORE_DAYS: ${{ inputs.days }}
+        RELEASE_STORE_DRY_RUN: ${{ inputs.dry-run }}
+      run: bash "$GITHUB_ACTION_PATH/store.sh"
