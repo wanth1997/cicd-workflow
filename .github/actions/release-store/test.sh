@@ -28,7 +28,8 @@ cat > "$tmp/bin/curl" <<'EOF'
 # Stand-in curl. $FAKE_DIR/state is {visibility, tags: {name: sha}, releases: [...]},
 # each release with assets [{id, name, size, state, digest}]; $FAKE_DIR/blob/<id>
 # is a file's content. $FAKE_DIR/fail has lines "METHOD PATTERN STATUS message":
-# STATUS exitN fails without an answer, lostN does the work first. The scripts
+# STATUS exitN fails without an answer, lostN does the work first, rawN answers
+# N with the message itself, which may be empty or broken JSON. The scripts
 # $FAKE_DIR/before and $FAKE_DIR/after run once, before and after the request
 # their first line names.
 set -euo pipefail
@@ -152,6 +153,7 @@ fi
 case "$fault" in
   exit*) exit "${fault#exit}" ;;
   "" | lost*) serve ;;
+  raw*) answer "${fault#raw}" "$message" ;;
   *) answer "$fault" "$(jq -nc --arg m "$message" '{message: $m}')" ;;
 esac
 {
@@ -165,6 +167,13 @@ case "$fault" in lost*) exit "${fault#lost}" ;; esac
 printf '%s' "$status"
 EOF
 chmod +x "$tmp/bin/curl"
+# jq 1.6 ends with 0 where jq 1.7 ends with 4: -e with nothing to read. This one
+# always does.
+mkdir "$tmp/jq16"
+printf '%s\n' '#!/usr/bin/env bash' 'code=0' "'$(command -v jq)' \"\$@\" || code=\$?" \
+  'if ((code == 4)); then code=0; fi' 'exit "$code"' > "$tmp/jq16/jq"
+chmod +x "$tmp/jq16/jq"
+jq16="PATH=$tmp/jq16:$tmp/bin:$PATH"
 
 sha_a=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 sha_b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -346,6 +355,32 @@ EOF
   no "another job published other files" "already exists with other content"
   is "another job published other files" "$(state -c '.releases | map(.id)')" '[5]'
 
+  # An answer without the value that is needed is not "there is none", and the next
+  # request is not made with null.
+  for answer in "raw200 " 'raw200 {"prerelease":true,"draft":false}' 'raw200 {"id":'; do
+    reset
+    echo "GET /releases/tags/* $answer" > "$tmp/gh/fail"
+    put "$jq16"
+    no "looking up the release: $answer" "cannot look up the release $rc: HTTP 200 (the answer lacks"
+    is "looking up the release: $answer" "$(tail -n 1 <<< "$calls")" "GET /releases/tags/$rc"
+  done
+  for answer in "raw201 " 'raw201 {"upload_url":"https://uploads.github.com/repos/example-org/example-app/releases/1/assets{?name,label}"}'; do
+    reset
+    echo "POST /releases $answer" > "$tmp/gh/fail"
+    put "$jq16"
+    no "creating the draft: $answer" "cannot create the release $rc: HTTP 201 (the answer lacks"
+    is "creating the draft: $answer" "$(tail -n 1 <<< "$calls")" "POST /releases"
+  done
+  reset
+  echo "POST /upload/* raw201 " > "$tmp/gh/fail"
+  put "$jq16"
+  no "an empty answer to the upload" "GitHub did not store app.tar.gz as it was sent"
+  hasnt "an empty answer to the upload" "$calls" '^PATCH'
+  reset
+  echo "PATCH /releases/* raw200 " > "$tmp/gh/fail"
+  put "$jq16"
+  no "an empty answer to the publishing" "GitHub did not publish $rc as a prerelease"
+
   # The tag alone exists.
   reset
   change --arg t "$rc" --arg s "$sha_a" '.tags[$t] = $s'
@@ -510,8 +545,8 @@ EOF
 
   get UNVERIFIED=true SHA256="$sums"
   no "both" "exclude each other"
-  for bad in nope '{}' '[]' '{"app.tar.gz":"abc"}' '{"app.tar.gz":1}' '{"../x":"'"$(printf '%064d' 0)"'"}'; do
-    get SHA256="$bad"
+  for bad in nope ' ' '{}' '[]' '{"app.tar.gz":"abc"}' '{"app.tar.gz":1}' '{"../x":"'"$(printf '%064d' 0)"'"}'; do
+    get SHA256="$bad" "$jq16"
     no "sha256 $bad" "sha256 must be a JSON object"
   done
   get SHA256="$sums" FILES=other.txt
@@ -690,6 +725,40 @@ test_prune() {
   prune
   no "the tag cannot be read" "cannot look up the tag ci-soak-100"
   is "the tag cannot be read" "$(ids)" '[1]'
+  # An answer without a SHA that can be read is not "there is no tag".
+  for answer in "200 no object" 'raw200 {"object":{"sha":null}}' 'raw200 {"object":{"sha":""}}' 'raw200 {"object":{"sha":7}}' \
+    'raw200 {"object":' "raw200 "; do
+    reset
+    release 1 ci-soak-100 "$old"
+    before="$(state -c .)"
+    echo "GET /git/ref/* $answer" > "$tmp/gh/fail"
+    prune "$jq16"
+    no "no SHA before: $answer" "deleted 0 of 1, then cannot look up the tag ci-soak-100: HTTP 200"
+    hasnt "no SHA before: $answer" "$calls" '^DELETE'
+    unchanged "no SHA before: $answer" "$before"
+    reset
+    release 1 ci-soak-100 "$old"
+    hook after "DELETE /releases/1" '.tags["ci-soak-100"] = "y"'
+    echo "echo 'GET /git/ref/* $answer' > '$tmp/gh/fail'" >> "$tmp/gh/after"
+    prune "$jq16"
+    no "no SHA in between: $answer" "deleted the release ci-soak-100 but kept its tag: cannot look up the tag"
+    is "no SHA in between: $answer" "$(state -c '[.releases, .tags]')" '[[],{"ci-soak-100":"y"}]'
+    hasnt "no SHA in between: $answer" "$calls" '^DELETE /git'
+  done
+  # A release without an id cannot be looked at again, so the list is not used.
+  for dry in true false; do
+    world
+    change 'del(.releases[0].id)'
+    before="$(state -c .)"
+    prune DRY_RUN="$dry"
+    no "a release without an id, dry-run $dry" "cannot read the releases: the answer is not a list"
+    unchanged "a release without an id, dry-run $dry" "$before"
+  done
+  world
+  echo "GET /releases\\?*page=2 raw200 " > "$tmp/gh/fail"
+  prune FAKE_PAGE=2 "$jq16"
+  no "an empty page" "cannot read the releases: the answer is not a list"
+  hasnt "an empty page" "$calls" '^DELETE'
   rm "$tmp/gh/fail"
 
   world

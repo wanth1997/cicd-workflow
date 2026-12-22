@@ -88,6 +88,12 @@ send() { # METHOD PATH: with $work/request as the JSON body
 
 body() { jq -r "$@" "$work/body"; }
 
+value() { # [JQ-OPTION ...] JQ-FILTER: what the last answer has there; false when that is nothing
+  local found
+  # jq 1.6 calls an empty answer a success even with -e, so look at the result.
+  found="$(body -e "$@" 2> /dev/null)" && [[ -n "$found" ]] && printf '%s' "$found"
+}
+
 server_date() { # GitHub's clock: the Date header of the last answer
   sed -n 's/^[Dd][Aa][Tt][Ee]: *//p' "$work/head" | tr -d '\r' | tail -n 1
 }
@@ -106,6 +112,8 @@ why() { # one line: the status, GitHub's own message, and what usually causes it
     hint="the token is not valid or has expired"
   elif [[ "$http" == 403 || "$http" == 404 ]]; then
     hint="the token may lack permission: this job needs 'permissions: contents: $need'"
+  elif [[ "$http" == 2* ]]; then
+    hint="the answer lacks what this step needs from it"
   fi
   printf 'HTTP %s%s%s' "$http" "${message:+: ${message:0:300}}" "${hint:+ ($hint)}"
 }
@@ -116,8 +124,9 @@ collect() { # PATH WHAT: every page of a list, as one JSON array in $work/list
   while :; do
     api GET "$1?per_page=100&page=$page"
     [[ "$http" == 200 ]] || die "cannot read $2: $(why)"
-    body -ce 'if type == "array" then . else error("not a list") end' >> "$work/pages" 2> /dev/null ||
-      die "cannot read $2: the answer is not a list"
+    [[ "$(value 'type == "array" and all(.[]; .id | type == "number")')" == true ]] ||
+      die "cannot read $2: the answer is not a list of things with an id"
+    cat "$work/body" >> "$work/pages"
     # Follow the header, not the page length: a page before the last can be short.
     grep -qi '^link:.*rel="next"' "$work/head" || break
     # Never go on with part of a list.
@@ -131,7 +140,7 @@ find_release() { # sets release_id: the published release of $tag, empty when th
   release_id=""
   api GET "/releases/tags/$tag"
   case "$http" in
-    200) release_id="$(body .id)" ;;
+    200) release_id="$(value '.id | numbers')" || die "cannot look up the release $tag: $(why)" ;;
     404) ;;
     *) die "cannot look up the release $tag: $(why)" ;;
   esac
@@ -275,7 +284,8 @@ put() {
   workflows="GitHub answers 403 or 404 also when the workflow files of $target differ from the default branch's: set target to the default branch then"
   send POST /releases
   [[ "$http" == 201 ]] || die "cannot create the release $tag: $(why). $workflows"
-  draft_id="$(body .id)"
+  draft_id="$(value '.id | numbers')" ||
+    die "cannot create the release $tag: $(why). An unfinished draft may stay; prune deletes it later"
   upload_url="$(body '.upload_url | sub("\\{.*$"; "")')"
   [[ "$upload_url" == https://* ]] || die "GitHub's upload address is not https"
 
@@ -283,8 +293,8 @@ put() {
     request POST "$upload_url?name=$name" --header 'Accept: application/vnd.github+json' \
       --header 'Content-Type: application/octet-stream' --upload-file "$path"
     [[ "$http" == 201 ]] || die "cannot upload $name, so $tag was not published: $(why)"
-    body -e --arg name "$name" --arg sha "sha256:$sha" --argjson size "$size" \
-      '.name == $name and .size == $size and .state == "uploaded" and (.digest == null or .digest == $sha)' > /dev/null ||
+    [[ "$(value --arg name "$name" --arg sha "sha256:$sha" --argjson size "$size" \
+      '.name == $name and .size == $size and .state == "uploaded" and (.digest == null or .digest == $sha)')" == true ]] ||
       die "GitHub did not store $name as it was sent, so $tag was not published"
     if [[ "$(body .digest)" == null ]]; then
       download "$(body .id)" "$name" "$size"
@@ -305,7 +315,7 @@ put() {
     put_done "is published with the same files"
     return 0
   fi
-  body -e '.draft == false and .prerelease == true' > /dev/null || die "GitHub did not publish $tag as a prerelease"
+  [[ "$(value '.draft == false and .prerelease == true')" == true ]] || die "GitHub did not publish $tag as a prerelease"
   draft_id=""
   put_done "published"
 }
@@ -322,7 +332,7 @@ get() {
     [[ "$unverified" != true ]] || die "sha256 and unverified exclude each other"
     expected="$(jq -cSe --arg name "$name_re" 'if type == "object" and length > 0 and all(to_entries[];
       (.key | test($name)) and (.value | type == "string" and test("^[0-9a-f]{64}$"))) then . else error("no") end' \
-      <<< "$expected" 2> /dev/null)" ||
+      <<< "$expected" 2> /dev/null)" && [[ -n "$expected" ]] ||
       die "sha256 must be a JSON object of file name to 64 lowercase hex digits, as put's output sha256"
     wanted="$(jq -c keys <<< "$expected")"
   fi
@@ -401,8 +411,8 @@ expired() { # FILE: a release or a list; an "id tag kind since" line for each on
 read_ref() { # sets ref: what the tag $tag points to, empty when there is none; false when that is unknown
   ref=""
   api GET "/git/ref/tags/$tag"
-  if [[ "$http" == 200 ]]; then ref="$(body .object.sha)"; fi
-  [[ "$http" == 200 || "$http" == 404 ]]
+  if [[ "$http" == 404 ]]; then return 0; fi
+  [[ "$http" == 200 ]] && ref="$(value '.object.sha | strings')"
 }
 
 delete_tag() { # SHA: the tag of the release just deleted, unless somebody used it again
