@@ -1,15 +1,16 @@
 name: pool-pick
 description: >-
-  Pick where a run's jobs go: a self-hosted pool host (pool-<host>-<class>) or
-  GitHub-hosted. Run it in a job on a GitHub-hosted runner. See README.md.
+  Pick which self-hosted pool host a run's jobs go to (pool-<host>-<class>).
+  The jobs run there, wait there, or this step fails; it never picks a
+  GitHub-hosted runner. See README.md.
 
 inputs:
   mode:
-    description: "auto (also when empty), pool, github, or a host id from hosts. Usually vars.POOL_RUNNER."
+    description: "auto (also when empty), pool (the same as auto), or a host id from hosts. github was removed and fails the step. Usually vars.POOL_RUNNER."
     required: false
     default: ""
   token:
-    description: "Read-only token: status variables (POOL_STATUS_<HOST>, POOL_FAST_LANE), the repository runner list, the runner group's runners."
+    description: "Read-only token: status variables (POOL_STATUS_<HOST>, POOL_FAST_LANE), the repository runner list, the runner group's runners. Empty fails the step."
     required: false
     default: ""
   status-repo:
@@ -25,15 +26,15 @@ inputs:
     required: false
     default: "heavy,light"
   github-heavy:
-    description: "runs-on for heavy jobs on GitHub-hosted: a label or a JSON array of labels."
+    description: "Deprecated: ignored with a warning, to be removed in the next minor version. No job goes to a GitHub-hosted runner."
     required: false
-    default: "ubuntu-latest"
+    default: ""
   github-light:
-    description: "runs-on for light jobs on GitHub-hosted: a label or a JSON array of labels."
+    description: "Deprecated: ignored with a warning, to be removed in the next minor version. No job goes to a GitHub-hosted runner."
     required: false
-    default: "ubuntu-latest"
+    default: ""
   prefer:
-    description: "Host that wins a tie, that fill prefer fills first, and that mode pool waits on when no host is accepting. Empty: ubuntu, or the first of hosts without ubuntu."
+    description: "Host that wins a tie, that fill prefer fills first, and that auto and pool wait on when no host is accepting. Empty: ubuntu, or the first of hosts without ubuntu."
     required: false
     default: ""
   fill:
@@ -65,25 +66,29 @@ inputs:
     required: false
     default: "1"
   max-backlog:
-    description: "Empty: a full pool queues. N: GitHub-hosted when more than N jobs would wait, this run included."
+    description: "Deprecated: ignored with a warning, to be removed in the next minor version. A full pool always queues."
     required: false
     default: ""
   runner-group-id:
-    description: "Id of this repository's runner group in its organization (a positive integer); its runners get the production label check too. Required for a pool pick: missing, empty or invalid means GitHub-hosted."
+    description: "Id of this repository's runner group in its organization (a positive integer); its runners get the production label check too. Required: missing, empty or invalid fails the step."
     required: false
     default: ""
   pr-head-repo:
     description: "Head repository of the pull request (owner/name)."
     required: false
     default: ${{ github.event.pull_request.head.repo.full_name }}
+  workflow-run-head-repo:
+    description: "Head repository (owner/name) of the run that triggered a workflow_run run. Another repository, or none, fails the step, and so does a workflow_run run in a repository that is not private."
+    required: false
+    default: ${{ github.event.workflow_run.head_repository.full_name }}
   repository-visibility:
-    description: "private, internal or public. Anything else counts as public."
+    description: "private, internal or public. Public or anything else fails the step; internal fails a workflow_run run."
     required: false
     default: ${{ github.event.repository.visibility }}
 
 outputs:
   runner:
-    description: "The pick: a host id (win, ubuntu, ...) or github. With heavy in classes, the heavy jobs' host (with split-heavy across multiple hosts, the host with the most heavy jobs, tie to prefer); light may run on another (runs_on_light)."
+    description: "The pick: a host id (win, ubuntu, ...); every output is empty when the step fails. With heavy in classes, the heavy jobs' host (with split-heavy across multiple hosts, the host with the most heavy jobs, tie to prefer); light may run on another (runs_on_light)."
     value: ${{ steps.pick.outputs.runner }}
   runs_on_heavy:
     description: "JSON for runs-on of heavy jobs (use with fromJSON); pool-<host>-heavy-fast for the fast lane's marked branch, or runs_on_heavy_jobs[0] (fastest host) with split-heavy."
@@ -98,10 +103,10 @@ outputs:
     description: "JSON array of runs-on values, one per heavy job (length heavy-jobs), ordered fastest host first (slowdown factor, prefer, hosts)."
     value: ${{ steps.pick.outputs.runs_on_heavy_jobs }}
   heavy_runners:
-    description: "JSON array of host ids (or github), one per heavy job, aligned with runs_on_heavy_jobs."
+    description: "JSON array of host ids, one per heavy job, aligned with runs_on_heavy_jobs."
     value: ${{ steps.pick.outputs.heavy_runners }}
   heavy_slowdown:
-    description: "Slowdown factor of runner as a decimal string (e.g. 1.0, 2.2); 1.0 for github or when slowdown is unset."
+    description: "Slowdown factor of runner as a decimal string (e.g. 1.0, 2.2); 1.0 when slowdown is unset."
     value: ${{ steps.pick.outputs.heavy_slowdown }}
 
 runs:
@@ -128,5 +133,6 @@ runs:
         POOL_LIGHT_JOBS: ${{ inputs.light-jobs }}
         POOL_RUNNER_GROUP_ID: ${{ inputs.runner-group-id }}
         POOL_PR_HEAD_REPO: ${{ inputs.pr-head-repo }}
+        POOL_WORKFLOW_RUN_HEAD_REPO: ${{ inputs.workflow-run-head-repo }}
         POOL_REPO_VISIBILITY: ${{ inputs.repository-visibility }}
       run: python3 -I "$GITHUB_ACTION_PATH/pick.py"

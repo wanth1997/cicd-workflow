@@ -130,6 +130,9 @@ pick() {
   heavy_jobs_out="$(sed -n 's/^runs_on_heavy_jobs=//p' "$tmp/out")"
   heavy_runners="$(sed -n 's/^heavy_runners=//p' "$tmp/out")"
   heavy_slowdown="$(sed -n 's/^heavy_slowdown=//p' "$tmp/out")"
+  # No input, status or failure may ever name a GitHub-hosted runner.
+  ! grep -q 'ubuntu-latest' <<<"$out" || fail "ubuntu-latest was printed ($*)"$'\n'"$out"
+  ! grep -q 'ubuntu-latest' "$tmp/out" "$tmp/summary" || fail "ubuntu-latest in the outputs or the summary ($*)"
   calls=0
   if [[ -f "$tmp/urls" ]]; then calls="$(wc -l < "$tmp/urls" | tr -d ' ')"; fi
 }
@@ -139,8 +142,19 @@ want() {
   [[ "$code" == 0 && "$got" == "$2" ]] || fail "$1: want $2, got '${got}' (exit $code)"$'\n'"$out"
   [[ -z "$(ls -A "$tmp/runner")" ]] || fail "$1: pick.py left files in RUNNER_TEMP"
 }
-# says CASE KIND TEXT: a KIND (notice|warning) annotation holds the whole pick
-# line and the line contains TEXT.
+# refused CASE [TEXT]: the step failed, wrote no output at all, and one error
+# annotation and the summary say so; the line contains TEXT.
+refused() {
+  cases=$((cases + 1))
+  [[ "$code" == 1 && ! -s "$tmp/out" ]] || fail "$1: want a failed step without outputs, got '${got}' (exit $code)"$'\n'"$out"
+  [[ "$(grep -c '^::error' <<<"$out")" == 1 ]] || fail "$1: not exactly one error"$'\n'"$out"
+  says "$1" error " fails: "
+  grep -qE '^    pool-pick: [a-z0-9]+ fails: ' "$tmp/summary" || fail "$1: not in the summary: $(cat "$tmp/summary")"
+  [[ -z "${2:-}" ]] || says "$1" error "$2"
+  [[ -z "$(ls -A "$tmp/runner")" ]] || fail "$1: pick.py left files in RUNNER_TEMP"
+}
+# says CASE KIND TEXT: a KIND (notice|warning|error) annotation holds the whole
+# pick line and the line contains TEXT.
 says() {
   local note
   note="$(grep "^::$2 title=pool-pick::pool-pick: " <<<"$out" || true)"
@@ -182,60 +196,155 @@ grep -q '^https://ghe.example.invalid/api/v3/repos/' "$tmp/urls" || fail "GITHUB
 pick POOL_MODE=auto
 want "auto set explicitly" ubuntu
 says "auto set explicitly" notice "pool-pick: auto picks ubuntu:"
-pick POOL_MODE=auto POOL_GITHUB_HEAVY='["self-hosted-not-used"]'
-want "github-heavy does not matter for a pool pick" ubuntu
 
-### Rule 1: untrusted runs, whatever the mode, with no lookup.
-for event in pull_request_target workflow_run; do
-  pick GITHUB_EVENT_NAME=$event POOL_MODE=ubuntu
-  want "event $event, pinned ubuntu" github
-  says "event $event" warning "untrusted run: event $event"
-  no_lookup "event $event"
+### Rule 1: an untrusted run fails the step, whatever the mode, with no lookup.
+pick GITHUB_EVENT_NAME=pull_request_target POOL_MODE=ubuntu
+refused "event pull_request_target, pinned ubuntu" "pool-pick: ubuntu fails: untrusted run: event pull_request_target"
+no_lookup "event pull_request_target"
+# workflow_run: trusted when the repository is private and the triggering run's
+# head repo is this repository; internal is enough for the other events only.
+pick GITHUB_EVENT_NAME=workflow_run POOL_WORKFLOW_RUN_HEAD_REPO=example-org/example-app
+want "workflow_run after a run of this repository" ubuntu
+pick GITHUB_EVENT_NAME=workflow_run POOL_WORKFLOW_RUN_HEAD_REPO=Example-Org/Example-App
+want "workflow_run after a run of this repository, other case" ubuntu
+for mode in auto pool ubuntu; do
+  pick GITHUB_EVENT_NAME=workflow_run POOL_WORKFLOW_RUN_HEAD_REPO=someone/example-app POOL_MODE=$mode
+  refused "workflow_run after a fork's run, mode $mode" \
+    "untrusted run: event workflow_run, the triggering run's head repo (someone/example-app) is another repository"
+  no_lookup "workflow_run after a fork's run, mode $mode"
 done
+pick GITHUB_EVENT_NAME=workflow_run POOL_PR_HEAD_REPO=example-org/example-app
+refused "workflow_run without its head repository" "the triggering run's head repo (unknown) is another repository"
+no_lookup "workflow_run without its head repository"
+for visibility in public ''; do
+  pick GITHUB_EVENT_NAME=workflow_run POOL_WORKFLOW_RUN_HEAD_REPO=example-org/example-app POOL_REPO_VISIBILITY=$visibility
+  refused "workflow_run of this repository, visibility '$visibility'" "untrusted run: the repository"
+  no_lookup "workflow_run of this repository, visibility '$visibility'"
+done
+for mode in auto pool ubuntu; do
+  pick GITHUB_EVENT_NAME=workflow_run POOL_WORKFLOW_RUN_HEAD_REPO=example-org/example-app POOL_REPO_VISIBILITY=internal POOL_MODE=$mode
+  refused "workflow_run of this internal repository, mode $mode" "untrusted run: event workflow_run in a repository that is internal, not private"
+  no_lookup "workflow_run of this internal repository, mode $mode"
+done
+for event in push schedule workflow_dispatch; do
+  pick GITHUB_EVENT_NAME=$event POOL_REPO_VISIBILITY=internal
+  want "$event in an internal repository" ubuntu
+done
+pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=example-org/example-app POOL_REPO_VISIBILITY=internal
+want "a pull request from this internal repository" ubuntu
+pick GITHUB_EVENT_NAME=workflow_run POOL_WORKFLOW_RUN_HEAD_REPO=example-org/example-app GITHUB_ACTOR='dependabot[bot]'
+refused "workflow_run by Dependabot" "untrusted run: a Dependabot run"
+pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=someone/example-app POOL_WORKFLOW_RUN_HEAD_REPO=example-org/example-app
+refused "workflow-run-head-repo does not count for a pull request" "untrusted run: the pull request head repo"
 pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=someone/example-app
-want "a pull request from a fork" github
-says "a pull request from a fork" warning "untrusted run: the pull request head repo (someone/example-app) is another repository"
-[[ "$heavy" == '"ubuntu-latest"' && "$light" == '"ubuntu-latest"' ]] || fail "runs_on for GitHub: $(cat "$tmp/out")"
+refused "a pull request from a fork" "untrusted run: the pull request head repo (someone/example-app) is another repository"
 no_lookup "a pull request from a fork"
+# action.yml hands the triggering run's head repo to pick.py.
+# shellcheck disable=SC2016 # the expressions are text here
+for text in 'default: ${{ github.event.workflow_run.head_repository.full_name }}' \
+  'POOL_WORKFLOW_RUN_HEAD_REPO: ${{ inputs.workflow-run-head-repo }}'; do
+  grep -qF -- "$text" "$here/action.yml" || fail "action.yml has no '$text'"
+done
 pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=someone/example-app POOL_MODE=win
-want "a pull request from a fork, pinned win" github
+refused "a pull request from a fork, pinned win"
 pick GITHUB_EVENT_NAME=pull_request_review POOL_PR_HEAD_REPO=someone/example-app
-want "a pull_request_review from a fork" github
+refused "a pull_request_review from a fork"
 pick GITHUB_EVENT_NAME=pull_request
-want "a pull request without its head repository" github
-says "a pull request without its head repository" warning "head repo (unknown)"
+refused "a pull request without its head repository"
+says "a pull request without its head repository" error "head repo (unknown)"
 pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=example-org/example-app
 want "a pull request from this repository" ubuntu
 pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=Example-Org/Example-App
 want "a pull request from this repository, other case" ubuntu
 pick GITHUB_ACTOR='dependabot[bot]'
-want "a Dependabot run" github
-says "a Dependabot run" warning "untrusted run: a Dependabot run"
+refused "a Dependabot run"
+says "a Dependabot run" error "untrusted run: a Dependabot run"
 no_lookup "a Dependabot run"
 pick GITHUB_TRIGGERING_ACTOR='dependabot[bot]' POOL_MODE=pool
-want "a re-run triggered by Dependabot, mode pool" github
+refused "a re-run triggered by Dependabot, mode pool"
 pick POOL_REPO_VISIBILITY=public POOL_MODE=ubuntu
-want "a public repository, pinned ubuntu" github
-says "a public repository" warning "untrusted run: the repository is public"
+refused "a public repository, pinned ubuntu"
+says "a public repository" error "untrusted run: the repository is public"
 no_lookup "a public repository"
 pick POOL_REPO_VISIBILITY=
-want "visibility unknown" github
-says "visibility unknown" warning "visibility is unknown (treated as public)"
+refused "visibility unknown"
+says "visibility unknown" error "visibility is unknown (treated as public)"
 pick POOL_REPO_VISIBILITY=internal
 want "an internal repository" ubuntu
 pick GITHUB_ACTOR=someone GITHUB_EVENT_NAME=push
 want "a push by a person" ubuntu
 
-### Rule 2: mode github; unknown modes fail.
+### Rule 2: mode github was removed; unknown modes fail.
+removed() {
+  cases=$((cases + 1))
+  [[ "$code" == 1 && ! -s "$tmp/out" ]] || fail "$1: mode github was accepted: exit $code, runner '$got'"
+  grep -q '^::error title=pool-pick::mode github was removed: pool-pick never picks a GitHub-hosted runner' <<<"$out" ||
+    fail "$1: no error that says github was removed"$'\n'"$out"
+  grep -q '^    pool-pick: mode github was removed: ' "$tmp/summary" || fail "$1: not in the summary: $(cat "$tmp/summary")"
+  no_lookup "$1"
+}
 pick POOL_MODE=github
-want "mode github" github
-says "mode github" notice "pool-pick: github picks github: mode github, no lookup"
-no_lookup "mode github"
+removed "mode github"
 pick POOL_MODE=github POOL_STATUS_REPO=
-want "mode github needs no status-repo" github
-pick POOL_MODE=github POOL_GITHUB_HEAVY=ubuntu-24.04-arm POOL_GITHUB_LIGHT='["ubuntu-24.04", "x"]'
-want "mode github, own GitHub-hosted runs-on" github
-[[ "$heavy" == '"ubuntu-24.04-arm"' && "$light" == '["ubuntu-24.04","x"]' ]] || fail "github runs-on: $(cat "$tmp/out")"
+removed "mode github without status-repo"
+pick --no-group POOL_MODE=github
+removed "mode github without runner-group-id"
+pick POOL_MODE=github GITHUB_ACTOR='dependabot[bot]'
+removed "mode github, untrusted"
+# deprecated CASE NAME ...: one warning for each input NAME, and no other.
+deprecated() {
+  local case="$1" name
+  shift
+  [[ "$(grep -c '^::warning' <<<"$out" || true)" == "$#" ]] || fail "$case: not $# warning(s)"$'\n'"$out"
+  for name in "$@"; do
+    [[ "$(grep -c "^::warning title=pool-pick::$name is ignored and will be removed: " <<<"$out")" == 1 ]] ||
+      fail "$case: not one warning for $name"$'\n'"$out"
+  done
+  ! grep -q 'OLD-VALUE' <<<"$out" || fail "$case: a value was printed"$'\n'"$out"
+  ! grep -q 'OLD-VALUE' "$tmp/out" "$tmp/summary" || fail "$case: a value reached the outputs or the summary"
+}
+# A caller with several old settings sees all of them in one run, also when the
+# step then fails on the mode or on another input.
+old=(POOL_GITHUB_HEAVY=OLD-VALUE-1 POOL_GITHUB_LIGHT=OLD-VALUE-2 POOL_MAX_BACKLOG=OLD-VALUE-3)
+pick POOL_MODE=github "${old[1]}"
+removed "mode github with github-light"
+deprecated "mode github with github-light" github-light
+pick POOL_MODE=github "${old[@]}"
+removed "mode github with every deprecated input"
+deprecated "mode github with every deprecated input" github-heavy github-light max-backlog
+for bad in POOL_MODE=nowhere POOL_HOSTS=WIN POOL_FILL=most POOL_SLOWDOWN=x POOL_LIGHT_JOBS=0; do
+  pick "$bad" "${old[@]}"
+  cases=$((cases + 1))
+  [[ "$code" == 1 && ! -s "$tmp/out" ]] || fail "$bad with deprecated inputs: exit $code"
+  deprecated "$bad" github-heavy github-light max-backlog
+  error="$(sed -n 's/^::error title=pool-pick:://p' <<<"$out")"
+  grep -qxF "    pool-pick: $error" "$tmp/summary" || fail "$bad: the error is not in the summary: $(cat "$tmp/summary")"
+done
+pick GITHUB_ACTOR='dependabot[bot]' "${old[@]}"
+refused "untrusted with deprecated inputs"
+deprecated "untrusted with deprecated inputs" github-heavy github-light max-backlog
+# The inputs of the removed pick are ignored, whatever they hold: the outputs of
+# a run without them, and one warning per input that names it, not its value.
+for mode in auto pool ubuntu; do
+  pick POOL_MODE=$mode
+  want "without the ignored inputs, mode $mode" ubuntu
+  grep -q '^::warning' <<<"$out" && fail "a warning without the ignored inputs, mode $mode"$'\n'"$out"
+  cp "$tmp/out" "$tmp/out.plain"
+  for old in github-heavy=POOL_GITHUB_HEAVY=ubuntu-latest github-light=POOL_GITHUB_LIGHT=ubuntu-latest \
+    'github-heavy=POOL_GITHUB_HEAVY=[not json' 'github-light=POOL_GITHUB_LIGHT=["ubuntu-latest", "x"]' \
+    max-backlog=POOL_MAX_BACKLOG=0 max-backlog=POOL_MAX_BACKLOG=two; do
+    pick POOL_MODE=$mode "${old#*=}"
+    want "ignored ${old#*=}, mode $mode" ubuntu
+    cmp -s "$tmp/out" "$tmp/out.plain" || fail "${old#*=} changed the outputs, mode $mode"
+    [[ "$(grep -c '^::warning' <<<"$out")" == 1 ]] || fail "${old#*=}: not one warning"$'\n'"$out"
+    grep -q "^::warning title=pool-pick::${old%%=*} is ignored and will be removed: " <<<"$out" ||
+      fail "${old#*=}: the warning does not name the input"$'\n'"$out"
+  done
+done
+pick POOL_GITHUB_HEAVY=ubuntu-latest POOL_GITHUB_LIGHT=ubuntu-latest POOL_MAX_BACKLOG=0
+want "all ignored inputs at once" ubuntu
+[[ "$(grep -c '^::warning title=pool-pick::.* is ignored and will be removed: ' <<<"$out")" == 3 ]] ||
+  fail "all ignored inputs: not three warnings"$'\n'"$out"
 # pc and srv are the hosts' old ids: not in the default hosts, so not a mode.
 for bad in macos-latest ubuntu-latest wsl mac ubuntu2 PC WIN pc srv; do
   pick POOL_MODE="$bad"
@@ -245,9 +354,7 @@ for bad in macos-latest ubuntu-latest wsl mac ubuntu2 PC WIN pc srv; do
   no_lookup "mode $bad"
 done
 # Other inputs are checked before anything is read.
-for bad in POOL_HOSTS=win,win POOL_CLASSES=heavy,gpu POOL_PREFER=ubuntu2 POOL_PREFER=pc POOL_MAX_BACKLOG=-1 \
-  POOL_MAX_BACKLOG=two POOL_STATUS_REPO=pool-status \
-  'POOL_GITHUB_HEAVY=[]' 'POOL_GITHUB_LIGHT=[1]' 'POOL_GITHUB_HEAVY=[not json'; do
+for bad in POOL_HOSTS=win,win POOL_CLASSES=heavy,gpu POOL_PREFER=ubuntu2 POOL_PREFER=pc POOL_STATUS_REPO=pool-status; do
   pick "$bad"
   cases=$((cases + 1))
   [[ "$code" == 1 && -z "$got" ]] || fail "$bad was accepted: exit $code, runner '$got'"
@@ -264,70 +371,70 @@ for bad in PC win,PC Win,ubuntu UBUNTU 2win win,pool-x win_2 'win ubuntu' win.2;
     fail "hosts $bad: no hosts error"$'\n'"$out"
   no_lookup "hosts $bad"
 done
-# auto, pool and github are modes (github is also a pick): never a host id.
+# auto and pool are modes, github was one: never a host id.
 for bad in win,github github auto pool pool,ubuntu ubuntu,auto; do
   pick POOL_HOSTS="$bad"
   cases=$((cases + 1))
   [[ "$code" == 1 && -z "$got" ]] || fail "hosts $bad (a reserved id) was accepted: exit $code, runner '$got'"
-  grep -qF '::error title=pool-pick::hosts must not use auto, pool or github as a host id (they are modes; github is also a pick)' <<<"$out" ||
+  grep -qF '::error title=pool-pick::hosts must not use auto, pool or github as a host id (they are reserved)' <<<"$out" ||
     fail "hosts $bad: no reserved-id error"$'\n'"$out"
   no_lookup "hosts $bad"
 done
-# An id with no status variable (a typo, a host not published yet) is unreadable: GitHub-hosted.
+# An id with no status variable (a typo, a host not published yet) is unreadable.
 pick POOL_HOSTS=win,wim
-want "hosts with an id that has no status" github
-says "hosts with an id that has no status" warning "status unreadable: wim request failed (HTTP 404)"
+refused "hosts with an id that has no status"
+says "hosts with an id that has no status" error "status unreadable: wim request failed (HTTP 404)"
 grep -qxF https://api.github.com/repos/example-org/pool-status/actions/variables/POOL_STATUS_WIM "$tmp/urls" ||
   fail "wim: wrong requests: $(cat "$tmp/urls")"
 pick POOL_HOSTS=win,ubuntu,ubuntu2 POOL_MODE=ubuntu2
-want "a third host, pinned, not published yet" github
-says "a third host" warning "status unreadable: ubuntu2 request failed (HTTP 404)"
+refused "a third host, pinned, not published yet"
+says "a third host" error "status unreadable: ubuntu2 request failed (HTTP 404)"
 
-### Rule 3: a status that cannot be read is GitHub-hosted, fixed modes too.
+### Rule 3: a status that cannot be read fails the step, fixed modes too.
 pick POOL_PICK_TOKEN=
-want "no token" github
-says "no token" warning "status unreadable: the token is empty"
+refused "no token"
+says "no token" error "status unreadable: the token is empty"
 no_lookup "no token"
 pick POOL_PICK_TOKEN= POOL_MODE=ubuntu
-want "no token, pinned ubuntu" github
+refused "no token, pinned ubuntu"
 pick POOL_PICK_TOKEN=$'two\nlines'
-want "a token with a line break" github
+refused "a token with a line break"
 no_lookup "a token with a line break"
 http var-ubuntu 401
 pick
-want "HTTP 401" github
-says "HTTP 401" warning "status unreadable: ubuntu request failed (HTTP 401)"
+refused "HTTP 401"
+says "HTTP 401" error "status unreadable: ubuntu request failed (HTTP 401)"
 pick POOL_MODE=ubuntu
-want "HTTP 401, pinned ubuntu" github
+refused "HTTP 401, pinned ubuntu"
 pick POOL_MODE=win
 want "HTTP 401 on ubuntu, pinned win reads only win" win
 reset
 http var-win fail
 pick
-want "curl fails" github
-says "curl fails" warning "status unreadable: win request failed (curl exit 7)"
+refused "curl fails"
+says "curl fails" error "status unreadable: win request failed (curl exit 7)"
 pick POOL_MODE=pool
-want "curl fails, mode pool" github
+refused "curl fails, mode pool"
 reset
 rm "$tmp/var-ubuntu.body"
 pick
-want "ubuntu has no status variable" github
-says "ubuntu has no status variable" warning "ubuntu request failed (HTTP 404)"
+refused "ubuntu has no status variable"
+says "ubuntu has no status variable" error "ubuntu request failed (HTTP 404)"
 pick POOL_HOSTS=win
 want "hosts win only" win
 reset
 printf 'not json' > "$tmp/var-win.body"
 pick
-want "a response that is not JSON" github
-says "a response that is not JSON" warning "status unreadable: win response is not json"
+refused "a response that is not JSON"
+says "a response that is not JSON" error "status unreadable: win response is not json"
 printf '{"name":"POOL_STATUS_WIN","updated_at":"2026-11-18T02:59:50Z"}' > "$tmp/var-win.body"
 pick
-want "a variable without a value" github
+refused "a variable without a value"
 var win status-valid-win-accepting.json 10
 python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["updated_at"]="yesterday"; json.dump(d,open(p,"w"))' "$tmp/var-win.body"
 pick
-want "a variable without a readable updated_at" github
-says "updated_at" warning "win variable has no updated_at"
+refused "a variable without a readable updated_at"
+says "updated_at" error "win variable has no updated_at"
 # The format's own examples: every invalid one is unreadable, except an unknown
 # field (readers ignore fields they do not know, pool/docs/status.md).
 for fixture in status-invalid-not-json status-invalid-unknown-version status-invalid-bool-seq \
@@ -335,15 +442,15 @@ for fixture in status-invalid-not-json status-invalid-unknown-version status-inv
   reset
   var win "$fixture.json" 10
   pick
-  want "$fixture" github
-  says "$fixture" warning "status unreadable: win "
+  refused "$fixture"
+  says "$fixture" error "status unreadable: win "
   pick POOL_MODE=win
-  want "$fixture, pinned win" github
+  refused "$fixture, pinned win"
 done
 reset
 var win status-invalid-unknown-version.json 10
 pick
-says "unknown version" warning "win status has unknown version 2"
+says "unknown version" error "win status has unknown version 2"
 reset
 var win status-invalid-extra-field.json 10
 pick POOL_MODE=win
@@ -363,20 +470,20 @@ done
 reset
 var win status-valid-win-accepting.json 10 'v=true'
 pick
-want "v true is not 1" github
+refused "v true is not 1"
 var win status-valid-win-accepting.json 10 'host="ubuntu"'
 pick
-want "a status naming another host" github
-says "a status naming another host" warning "win status names another host"
+refused "a status naming another host"
+says "a status naming another host" error "win status names another host"
 var win status-valid-win-accepting.json 10 'classes.light.busy=-1'
 pick
-want "a negative count" github
+refused "a negative count"
 var win status-valid-win-accepting.json 10 'classes.heavy=DELETE'
 pick
-want "no heavy class" github
+refused "no heavy class"
 var win status-valid-win-accepting.json 10 'repos="example-app"'
 pick
-want "repos not a list" github
+refused "repos not a list"
 var win status-valid-win-accepting.json 10 'guard=DELETE' 'image=DELETE' 'refused_24h=DELETE'
 pick POOL_MODE=win
 want "fields pick does not use may be missing" win
@@ -385,45 +492,45 @@ want "fields pick does not use may be missing" win
 reset
 runners repo-runners 3 "self-hosted pool-win-heavy" "self-hosted pool-ubuntu-light" "self-hosted pool-ubuntu-heavy production"
 pick
-want "a pool runner with a production label" github
-says "a pool runner with a production label" warning "1 runner(s) in the repository runner list carry a pool label and a prod label"
+refused "a pool runner with a production label"
+says "a pool runner with a production label" error "1 runner(s) in the repository runner list carry a pool label and a prod label"
 pick POOL_MODE=ubuntu
-want "a production pool runner, pinned ubuntu" github
+refused "a production pool runner, pinned ubuntu"
 pick POOL_MODE=pool
-want "a production pool runner, mode pool" github
+refused "a production pool runner, mode pool"
 runners repo-runners 2 "self-hosted Linux X64 pool-ubuntu-heavy" "self-hosted Linux X64 Prod-Deploy"
 pick
 want "a production runner without a pool label" ubuntu
 runners repo-runners 1 "self-hosted POOL-WIN-LIGHT myprodbox"
 pick
-want "labels compare without case, prod anywhere in a label" github
+refused "labels compare without case, prod anywhere in a label"
 reset
 runners repo-runners 0
 pick
 want "no repository runner at all" ubuntu
 runners repo-runners 5 "self-hosted pool-win-heavy"
 pick
-want "an incomplete runner list" github
-says "an incomplete runner list" warning "the repository runner list unreadable: incomplete (1 of 5 runners)"
+refused "an incomplete runner list"
+says "an incomplete runner list" error "the repository runner list unreadable: incomplete (1 of 5 runners)"
 pick POOL_MODE=ubuntu
-want "an incomplete runner list, pinned ubuntu" github
+refused "an incomplete runner list, pinned ubuntu"
 printf 'not json' > "$tmp/repo-runners.body"
 pick
-want "an unreadable runner list" github
-says "an unreadable runner list" warning "the repository runner list unreadable: response is not json"
+refused "an unreadable runner list"
+says "an unreadable runner list" error "the repository runner list unreadable: response is not json"
 printf '{"total_count":1,"runners":[{"name":"x"}]}' > "$tmp/repo-runners.body"
 pick
-want "a runner without labels" github
+refused "a runner without labels"
 reset
 http repo-runners 403
 pick
-want "the runner list returns 403" github
-says "the runner list returns 403" warning "the repository runner list unreadable: request failed (HTTP 403)"
+refused "the runner list returns 403"
+says "the runner list returns 403" error "the repository runner list unreadable: request failed (HTTP 403)"
 http repo-runners fail
 pick POOL_MODE=win
-want "the runner list request fails, pinned win" github
+refused "the runner list request fails, pinned win"
 # The runner group of the repository (org): always read; without a valid
-# runner-group-id the run is GitHub-hosted (fail closed), with no lookup.
+# runner-group-id the step fails, with no lookup.
 reset
 pick POOL_RUNNER_GROUP_ID=42
 want "group runners read and clean" ubuntu
@@ -431,46 +538,40 @@ grep -qxF 'https://api.github.com/orgs/example-org/actions/runner-groups/42/runn
   fail "no group lookup: $(cat "$tmp/urls")"
 runners group-runners 2 "self-hosted pool-ubuntu-heavy" "self-hosted pool-ubuntu-light prod"
 pick POOL_RUNNER_GROUP_ID=42
-want "a production pool runner in the group" github
-says "group prod" warning "1 runner(s) in the runner group 42 list carry a pool label and a prod label"
+refused "a production pool runner in the group"
+says "group prod" error "1 runner(s) in the runner group 42 list carry a pool label and a prod label"
 pick --no-group
-want "runner-group-id left out" github
-says "runner-group-id left out" warning "pool-pick: auto picks github: runner-group-id is empty: the runner group cannot be checked"
-[[ "$reason" == "runner-group-id is empty: the runner group cannot be checked" ]] || fail "left out: reason output '$reason'"
-grep -qF "auto picks github: runner-group-id is empty" "$tmp/summary" || fail "left out: not in the summary"
+refused "runner-group-id left out"
+says "runner-group-id left out" error "pool-pick: auto fails: runner-group-id is empty: the runner group cannot be checked"
+grep -qF "auto fails: runner-group-id is empty" "$tmp/summary" || fail "left out: not in the summary"
 no_lookup "runner-group-id left out"
 runners group-runners 1 "self-hosted pool-ubuntu-heavy"
 for mode in auto pool ubuntu win; do
   pick POOL_RUNNER_GROUP_ID= POOL_MODE=$mode
-  want "runner-group-id empty, mode $mode" github
-  says "runner-group-id empty, mode $mode" warning "picks github: runner-group-id is empty"
+  refused "runner-group-id empty, mode $mode"
+  says "runner-group-id empty, mode $mode" error "fails: runner-group-id is empty"
   no_lookup "runner-group-id empty, mode $mode"
 done
 for bad in 12a 0 -1 4.2 ' 42x' "$(printf '42\n::error::x')"; do
   pick POOL_RUNNER_GROUP_ID="$bad"
-  want "runner-group-id '$bad'" github
-  says "runner-group-id '$bad'" warning "is not a positive integer: the runner group cannot be checked"
-  grep -q '^::error' <<<"$out" && fail "runner-group-id '$bad' injected a workflow command"
+  refused "runner-group-id '$bad'"
+  says "runner-group-id '$bad'" error "is not a positive integer: the runner group cannot be checked"
   no_lookup "runner-group-id '$bad'"
 done
-grep -qF "$reason" "$tmp/summary" || fail "bad id: the reason is not in the summary"
+grep -qF "is not a positive integer" "$tmp/summary" || fail "bad id: the reason is not in the summary"
 pick --no-group GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=someone/example-app
-want "untrusted without runner-group-id" github
-says "untrusted without runner-group-id" warning "untrusted run: the pull request head repo"
+refused "untrusted without runner-group-id"
+says "untrusted without runner-group-id" error "untrusted run: the pull request head repo"
 no_lookup "untrusted without runner-group-id"
-pick --no-group POOL_MODE=github
-want "mode github without runner-group-id" github
-says "mode github without runner-group-id" notice "mode github, no lookup"
-no_lookup "mode github without runner-group-id"
 reset
 http group-runners 404
 pick POOL_RUNNER_GROUP_ID=42 POOL_MODE=ubuntu
-want "the group list cannot be read" github
-says "the group list cannot be read" warning "the runner group 42 list unreadable: request failed (HTTP 404)"
+refused "the group list cannot be read"
+says "the group list cannot be read" error "the runner group 42 list unreadable: request failed (HTTP 404)"
 reset
 runners group-runners 3 "self-hosted pool-ubuntu-heavy"
 pick POOL_RUNNER_GROUP_ID=42
-want "an incomplete group list" github
+refused "an incomplete group list"
 # Pages: 150 runners, 100 per page.
 reset
 args=()
@@ -483,15 +584,15 @@ grep -qxF 'https://api.github.com/repos/example-org/example-app/actions/runners?
   fail "page 2 not read: $(cat "$tmp/urls")"
 runners repo-runners.p2 150 "${args[@]:0:49}" "self-hosted pool-ubuntu-heavy prod"
 pick
-want "a production pool runner on page 2" github
+refused "a production pool runner on page 2"
 runners repo-runners.p2 150
 pick
-want "page 2 comes back empty" github
-says "pages" warning "incomplete (100 of 150 runners)"
+refused "page 2 comes back empty"
+says "pages" error "incomplete (100 of 150 runners)"
 rm "$tmp/repo-runners.p2.body"
 pick
-want "page 2 cannot be read" github
-says "page 2" warning "the repository runner list unreadable: request failed (HTTP 404)"
+refused "page 2 cannot be read"
+says "page 2" error "the repository runner list unreadable: request failed (HTTP 404)"
 rm -f "$tmp/repo-runners.p2.status"
 
 ### Rule 5: candidates.
@@ -502,17 +603,27 @@ pick
 want "120 s old is fresh, 121 s is offline" ubuntu
 var ubuntu status-valid-ubuntu-accepting.json 121 'repos=["example-app"]'
 pick
-want "both offline" github
-says "both offline" warning "no pool host can take the run: win: offline (status 121s old); ubuntu: offline (status 121s old)"
+want "both offline: waits on prefer ubuntu" ubuntu
+says "both offline" warning "pool-pick: auto picks ubuntu: no pool host is accepting (win: offline (status 121s old); ubuntu: offline (status 121s old)): waits on ubuntu"
+[[ "$heavy" == '"pool-ubuntu-heavy"' && "$light" == '"pool-ubuntu-light"' ]] || fail "both offline: runs_on $(cat "$tmp/out")"
+pick POOL_PREFER=win
+want "both offline: waits on prefer win" win
+[[ "$heavy" == '"pool-win-heavy"' && "$light" == '"pool-win-light"' ]] || fail "both offline, prefer win: runs_on $(cat "$tmp/out")"
+pick POOL_CLASSES=light
+want "both offline, light only" ubuntu
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=2
+want "both offline, split-heavy: every heavy job waits on prefer" ubuntu
+[[ "$heavy_jobs_out" == '["pool-ubuntu-heavy","pool-ubuntu-heavy"]' && "$heavy_runners" == '["ubuntu","ubuntu"]' ]] ||
+  fail "both offline, split-heavy: $(cat "$tmp/out")"
 reset
 var ubuntu status-valid-ubuntu-draining.json 10 'repos=["example-app"]'
 var win status-valid-win-held.json 10
 pick
-want "held and draining" github
+want "held and draining: waits on prefer" ubuntu
 says "held and draining" warning "win: held; ubuntu: draining"
 var win status-valid-win-paused.json 500
 pick
-want "paused and offline" github
+want "paused and offline: waits on prefer" ubuntu
 says "paused and offline" warning "win: offline (status 500s old), paused"
 grep -q '^pool-pick detail: win state=paused age=500s listed=yes .* reason=guard layer 1: avail 3920 MB < 4000 MB$' <<<"$out" ||
   fail "the host's own reason is not in the log"$'\n'"$out"
@@ -527,8 +638,8 @@ pick
 want "repos compare without case" win
 var win status-valid-win-accepting.json 10 'repos=["pool-canary"]'
 pick
-want "no host lists the repository (no runner registered)" github
-says "no host lists the repository" warning "win: repo not in repos; ubuntu: repo not in repos"
+refused "no host lists the repository (no runner registered)"
+says "no host lists the repository" error "win: repo not in repos; ubuntu: repo not in repos"
 reset
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.slots=0' 'classes.light.busy=0'
 pick
@@ -537,11 +648,56 @@ pick POOL_CLASSES=heavy
 want "a heavy-only workflow does not need a light slot" ubuntu
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=0' 'classes.heavy.busy=0'
 pick
-want "no heavy slot on win, no light slot on ubuntu" github
-says "no heavy slot on win" warning "win: no heavy slot; ubuntu: no light slot"
+want "no heavy slot on win now, no light slot on ubuntu" win
+says "no heavy slot on win" warning "no pool host is accepting (win: no heavy slot; ubuntu: no light slot): waits on win"
+var win status-valid-win-accepting.json 10 'classes.light.slots=0' 'classes.light.busy=0'
+pick
+refused "no light slot anywhere: the light jobs would never start" "no pool host serves the run: win: no light slot; ubuntu: no light slot"
+grep -q '^pool-pick detail: ubuntu state=accepting ' <<<"$out" || fail "a refusal without the hosts' detail lines"$'\n'"$out"
+grep -q '^    pool-pick detail: win state=accepting ' "$tmp/summary" || fail "a refusal's summary has no detail lines"
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=0' 'classes.heavy.busy=0'
 pick POOL_CLASSES=light
 want "a light-only workflow" win
 says "a light-only workflow" notice "win has 1 free light slot(s)"
+
+### Rule 7, no candidate: prefer whenever it can serve the run, then the hosts order.
+# prefer win has 0 heavy slots now (an xl job borrows them), the other host is
+# offline with heavy slots: the jobs wait on win.
+reset
+var ubuntu status-valid-ubuntu-accepting.json 500 'repos=["example-app"]'
+for state in accepting paused held draining; do
+  var win status-valid-win-accepting.json 10 "state=\"$state\"" 'classes.heavy.slots=0' 'classes.heavy.busy=0'
+  for mode in auto pool; do
+    pick POOL_PREFER=win POOL_MODE=$mode
+    want "prefer win $state with its heavy slots lent, ubuntu offline, mode $mode" win
+    says "prefer win $state, mode $mode" warning "): waits on win"
+    [[ "$heavy" == '"pool-win-heavy"' && "$light" == '"pool-win-light"' ]] || fail "prefer win $state: runs_on $(cat "$tmp/out")"
+  done
+done
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=0' 'classes.heavy.busy=0'
+pick POOL_PREFER=win POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=2
+want "prefer win with its heavy slots lent, split-heavy" win
+[[ "$heavy_runners" == '["win","win"]' ]] || fail "prefer win lent, split-heavy: $heavy_runners"
+# The other way round: prefer ubuntu is offline itself, so it is where the jobs wait.
+pick POOL_PREFER=ubuntu
+want "prefer ubuntu offline, win's heavy slots lent" ubuntu
+# A prefer that cannot serve the run: the first of hosts that can.
+for patch in 'repos=["pool-canary"]' 'classes.light.slots=0'; do
+  var win status-valid-win-accepting.json 10 'classes.heavy.slots=0' 'classes.heavy.busy=0' "$patch"
+  for mode in auto pool; do
+    pick POOL_PREFER=win POOL_MODE=$mode
+    want "prefer win cannot serve the run ($patch), mode $mode" ubuntu
+    says "prefer win cannot serve ($patch), mode $mode" warning "): waits on ubuntu"
+  done
+done
+var win status-valid-win-paused.json 10 'classes.heavy.slots=0' 'classes.heavy.busy=0'
+var ubuntu2 status-valid-ubuntu-accepting.json 500 'host="ubuntu2"' 'repos=["example-app"]'
+var ubuntu status-valid-ubuntu-accepting.json 10
+pick POOL_HOSTS=win,ubuntu2,ubuntu POOL_PREFER=ubuntu
+want "prefer ubuntu does not list the repository: win, first of hosts" win
+pick POOL_HOSTS=ubuntu2,win,ubuntu POOL_PREFER=ubuntu
+want "prefer ubuntu does not list the repository: ubuntu2, first of hosts" ubuntu2
+rm -f "$tmp/var-ubuntu2.body"
 
 ### Rule 6: auto chooses the most free heavy slots; a tie goes to prefer (ubuntu).
 reset
@@ -554,20 +710,16 @@ var win status-valid-win-accepting.json 10 'classes.heavy.slots=4'
 pick
 want "win has more free heavy slots" win
 says "win has more" notice "win has 3 free heavy slot(s)"
-# Full: queue on the smallest backlog (D19 A), unless max-backlog is reached.
+# Full: queue on the smallest backlog, however long.
 reset
 var win status-valid-win-accepting.json 10 'classes.heavy.queued=2'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
 pick
 want "full: ubuntu has 1 waiting, win 2" ubuntu
 says "full" notice "pool full, queued on ubuntu (2 job(s) waiting, this run included)"
-pick POOL_MAX_BACKLOG=2
-want "max-backlog 2, 2 would wait" ubuntu
-pick POOL_MAX_BACKLOG=1
-want "max-backlog 1, 2 would wait" github
-says "max-backlog 1" warning "pool full: 2 job(s) would wait on ubuntu, over max-backlog 1"
 pick POOL_MAX_BACKLOG=0
-want "max-backlog 0 never queues" github
+want "full, max-backlog 0 is ignored: still queues" ubuntu
+says "full, max-backlog 0" notice "pool full, queued on ubuntu (2 job(s) waiting, this run included)"
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=2'
 pick
 want "full: tie in backlog goes to ubuntu" ubuntu
@@ -577,8 +729,6 @@ var win status-valid-win-accepting.json 10
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
 pick
 want "full, nobody waiting yet: tie to ubuntu" ubuntu
-pick POOL_MODE=pool POOL_MAX_BACKLOG=0
-want "mode pool ignores max-backlog" ubuntu
 
 ### Rule 6, fill prefer: prefer takes the run while it has a free main-class slot.
 reset
@@ -610,15 +760,12 @@ reset
 pick POOL_FILL=prefer POOL_PREFER=win
 want "fill prefer: win full, ubuntu free" ubuntu
 [[ "$reason" == "ubuntu has 2 free heavy slot(s)" ]] || fail "fill prefer, win full: reason output '$reason'"
-# Both full: the smallest backlog, max-backlog as before.
+# Both full: the smallest backlog.
 var win status-valid-win-accepting.json 10 'classes.heavy.queued=1'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
 pick POOL_FILL=prefer POOL_PREFER=win
 want "fill prefer, full: ubuntu 0 waiting, win 1" ubuntu
 says "fill prefer full" notice "pool full, queued on ubuntu (1 job(s) waiting, this run included)"
-pick POOL_FILL=prefer POOL_PREFER=win POOL_MAX_BACKLOG=0
-want "fill prefer, full, max-backlog 0" github
-says "fill prefer max-backlog 0" warning "pool full: 1 job(s) would wait on ubuntu, over max-backlog 0"
 # A backlog tie goes to prefer.
 var win status-valid-win-accepting.json 10
 pick POOL_FILL=prefer POOL_PREFER=win
@@ -681,11 +828,6 @@ wantr "slowdown: ubuntu busy with 9, win backlog 29" win "win finish 19.0 < ubun
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=28'
 pick "${sd[@]}"
 wantr "slowdown: ubuntu busy with 9, win backlog 30" ubuntu "ubuntu finish 19.8 < win 20.0 (slowdown)"
-pick "${sd[@]}" POOL_MAX_BACKLOG=8
-wantr "slowdown, full: max-backlog 8, 8 would wait on ubuntu" ubuntu "ubuntu finish 19.8 < win 20.0 (slowdown)"
-pick "${sd[@]}" POOL_MAX_BACKLOG=7
-wantr "slowdown, full: max-backlog 7" github \
-  "pool full: 8 job(s) would wait on ubuntu, over max-backlog 7 (ubuntu finish 19.8 < win 20.0 (slowdown))"
 # A tie goes to prefer, compared exactly (5 x 2.2 is 11, not 11.000000000000002).
 reset
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]'
@@ -723,27 +865,12 @@ rm -f "$tmp/var-ubuntu2.body"
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=1'
 pick POOL_CLASSES=light POOL_SLOWDOWN=ubuntu=2.2
 wantr "slowdown, light only" win "win finish 1.0 < ubuntu 2.2 (slowdown)"
-# max-backlog as before when every candidate is full, on the host picked; mode pool ignores it.
+# Every candidate full: the smallest finish still takes the run.
 reset
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=3'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
 pick POOL_SLOWDOWN=ubuntu=2.2
 wantr "slowdown, full" win "win finish 3.0 < ubuntu 4.4 (slowdown)"
-pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=4
-wantr "slowdown, full, max-backlog 4, 4 would wait on win" win "win finish 3.0 < ubuntu 4.4 (slowdown)"
-pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=3
-wantr "slowdown, full, max-backlog 3" github \
-  "pool full: 4 job(s) would wait on win, over max-backlog 3 (win finish 3.0 < ubuntu 4.4 (slowdown))"
-says "slowdown max-backlog" warning "pool-pick: auto picks github: pool full: 4 job(s) would wait on win"
-[[ "$heavy" == '"ubuntu-latest"' ]] || fail "slowdown max-backlog: runs_on_heavy $heavy"
-pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=0 POOL_MODE=pool
-wantr "slowdown, mode pool ignores max-backlog" win "win finish 3.0 < ubuntu 4.4 (slowdown)"
-var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0'
-pick POOL_SLOWDOWN=ubuntu=2.2 POOL_MAX_BACKLOG=0 POOL_HEAVY_JOBS=9
-wantr "slowdown, win has room: max-backlog does not apply" win "win finish 5.0 < ubuntu 13.2 (slowdown)"
-pick POOL_SLOWDOWN=win=3 POOL_MAX_BACKLOG=0 POOL_HEAVY_JOBS=9
-wantr "slowdown picks full ubuntu while win has room: max-backlog does not apply" ubuntu \
-  "ubuntu finish 6.0 < win 15.0 (slowdown)"
 # The other rules stay: candidates, pinned hosts, no candidate.
 reset
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0' 'state="held"'
@@ -757,16 +884,16 @@ var ubuntu status-valid-ubuntu-accepting.json 10
 pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9
 wantr "slowdown: ubuntu does not list the repository" win "win finish 14.0 (slowdown)"
 pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_MODE=ubuntu
-wantr "slowdown does not move a pinned host" github "pinned host ubuntu: repo not in repos"
+refused "slowdown does not move a pinned host" "pinned host ubuntu: repo not in repos: the jobs would never start"
 var win status-valid-win-accepting.json 10 'repos=["pool-canary"]'
 pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9
-want "slowdown, no candidate" github
-says "slowdown, no candidate" warning "no pool host can take the run: win: repo not in repos; ubuntu: repo not in repos"
+refused "slowdown, no candidate"
+says "slowdown, no candidate" error "no pool host serves the run: win: repo not in repos; ubuntu: repo not in repos"
 reset
 pick POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=9 POOL_MODE=win
 wantr "slowdown, pinned win" win "pinned to win (0 free heavy slot(s))"
 pick POOL_SLOWDOWN=ubuntu=2.2 GITHUB_ACTOR='dependabot[bot]'
-want "slowdown, untrusted" github
+refused "slowdown, untrusted"
 no_lookup "slowdown, untrusted"
 # Without slowdown heavy-jobs changes nothing: the v0.13.0 picks and reasons.
 reset
@@ -774,10 +901,6 @@ pick POOL_HEAVY_JOBS=9
 wantr "heavy-jobs without slowdown" ubuntu "ubuntu has 2 free heavy slot(s)"
 pick POOL_SLOWDOWN= POOL_HEAVY_JOBS=9 POOL_FILL=prefer POOL_PREFER=win
 wantr "heavy-jobs without slowdown, fill prefer, win full" ubuntu "ubuntu has 2 free heavy slot(s)"
-var win status-valid-win-accepting.json 10 'classes.heavy.queued=2'
-var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
-pick POOL_HEAVY_JOBS=9 POOL_MAX_BACKLOG=1
-wantr "heavy-jobs without slowdown, max-backlog" github "pool full: 2 job(s) would wait on ubuntu, over max-backlog 1"
 # A malformed slowdown or heavy-jobs fails before anything is read.
 for bad in ubuntu ubuntu= =2 ubuntu=0.5 ubuntu=0.99 ubuntu=10.01 ubuntu=11 ubuntu=2.234 ubuntu=2. ubuntu=.5 \
   ubuntu=1e1 ubuntu=nan ubuntu=-2 ubuntu=+2 'ubuntu=2,' ',ubuntu=2' ubuntu:2 'ubuntu=2;win=1' ubuntu=2.2,ubuntu=3 \
@@ -840,13 +963,17 @@ says "pinned win held" warning "pinned to win, offline (status 4000s old), held:
 [[ "$light" == '"pool-win-light"' ]] || fail "pinned win offline: runs_on_light $light"
 var win status-valid-win-accepting.json 10 'repos=["pool-canary"]'
 pick POOL_MODE=win
-want "pinned win, repository not listed" github
-says "pinned win not listed" warning "pinned host win: repo not in repos"
+refused "pinned win, repository not listed"
+says "pinned win not listed" error "pinned host win: repo not in repos"
 var win status-valid-win-accepting.json 10 'classes.light.slots=0'
 pick POOL_MODE=win
-want "pinned win, no light slot (the light jobs would never start)" github
+refused "pinned win, no light slot" "pinned host win: no light slot: the jobs would never start"
 pick POOL_MODE=win POOL_CLASSES=heavy
 want "pinned win, heavy only" win
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=0' 'classes.heavy.busy=0'
+pick POOL_MODE=win
+want "pinned win, heavy slots lent to an xl job: waits" win
+says "pinned win, no heavy slot now" warning "pinned to win, no heavy slot: the jobs wait for it"
 # pool: the accepting hosts first, else prefer, else the first that can.
 reset
 pick POOL_MODE=pool
@@ -865,8 +992,8 @@ pick POOL_MODE=pool
 want "mode pool, both offline, ubuntu does not list the repository" win
 var win status-valid-win-held.json 10 'repos=["pool-canary"]'
 pick POOL_MODE=pool
-want "mode pool, no host lists the repository" github
-says "mode pool no host" warning "no pool host serves the run: win: repo not in repos, held; ubuntu: repo not in repos, offline (status 600s old)"
+refused "mode pool, no host lists the repository"
+says "mode pool no host" error "no pool host serves the run: win: repo not in repos, held; ubuntu: repo not in repos, offline (status 600s old)"
 
 ### Host ids: the defaults (hosts win,ubuntu, prefer ubuntu) and the switch from pc,srv.
 reset
@@ -908,12 +1035,12 @@ says "hosts pc,ubuntu fill prefer" notice "pool-pick: auto picks pc: pc has 1 fr
 pick POOL_HOSTS=pc,ubuntu POOL_MODE=win
 cases=$((cases + 1))
 [[ "$code" == 1 && -z "$got" ]] || fail "hosts pc,ubuntu: mode win was accepted: exit $code, runner '$got'"
-grep -qF '::error title=pool-pick::mode must be unset, auto, pool, github or one of pc, ubuntu' <<<"$out" ||
+grep -qF '::error title=pool-pick::mode must be unset, auto, pool or one of pc, ubuntu' <<<"$out" ||
   fail "hosts pc,ubuntu, mode win: no error"$'\n'"$out"
 var pc status-valid-win-accepting.json 10
 pick POOL_HOSTS=pc,ubuntu
-want "hosts pc,ubuntu: a pc variable that still says win" github
-says "pc variable says win" warning "pc status names another host"
+refused "hosts pc,ubuntu: a pc variable that still says win"
+says "pc variable says win" error "pc status names another host"
 rm -f "$tmp/var-pc.body" "$tmp/var-ubuntu2.body"
 
 ### Annotation data is escaped; outputs stay on one line.
@@ -924,9 +1051,9 @@ want "a host reason with a newline and %" win
 grep -q '^::error' <<<"$out" && fail "a host reason injected a workflow command"
 grep -qF 'reason=100% warning ::error::x' <<<"$out" || fail "the host reason is not on one line"$'\n'"$out"
 pick GITHUB_EVENT_NAME=pull_request POOL_PR_HEAD_REPO=$'evil/r\n::error::x%'
-want "a head repo with a newline and %" github
-grep -q '^::error' <<<"$out" && fail "a head repo injected a workflow command"
-says "escaped" warning "(evil/r ::error::x%25)"
+refused "a head repo with a newline and %"
+says "escaped" error "(evil/r ::error::x%25)"
+pick
 [[ "$(grep -c '' "$tmp/out")" == 7 ]] || fail "GITHUB_OUTPUT is not seven lines: $(cat "$tmp/out")"
 
 ### Rule 8: the fast lane. The mark fixtures are copies of the format's own
@@ -1247,7 +1374,7 @@ for run in "GITHUB_REF_NAME=main" "GITHUB_REF_NAME=main POOL_MODE=win" "GITHUB_R
   cmp -s "$tmp/out" "$tmp/out.nofast" || fail "lent, unmarked ($run): outputs differ from a status without fast"$'\n'"$(cat "$tmp/out.nofast")"$'\n'"$(cat "$tmp/out")"
   cases=$((cases + 1))
 done
-[[ "$got" == github ]] || fail "lent, unmarked, only win serves: want github, got $got"
+[[ "$got" == win ]] || fail "lent, unmarked, only win serves: want win (the jobs wait), got $got"
 # A host without a light slot still cannot take a run that asks for light.
 fast_reset
 var win status-valid-win-fast.json 10 'classes.light.slots=0' 'classes.light.busy=0'
@@ -1256,11 +1383,11 @@ plain "win with fast, no light slot" ubuntu
 no_mark_read "win with fast, no light slot"
 pick "${marked[@]}" POOL_CLASSES=heavy
 fast "win with fast, no light slot, heavy only"
-# A fast win cannot take the run: the ordinary choice; nothing at all is GitHub-hosted then.
+# A fast win cannot take the run: the ordinary choice, here a queue.
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
 var win status-valid-win-fast.json 10 'state="paused"'
-pick "${marked[@]}" POOL_MAX_BACKLOG=0
-want "win paused, ubuntu full, max-backlog 0" github
+pick "${marked[@]}"
+want "win paused, ubuntu full" ubuntu
 # A fast field pick cannot use is no fast: the label is never given.
 for patch in 'fast.label="pool-win-light-fast"' 'fast.label="pool-ubuntu-heavy-fast"' 'fast.label=7' 'fast.marked="yes"' \
   'fast.busy=-1' 'fast.queued=DELETE' 'fast=[]' 'fast=DELETE'; do
@@ -1284,13 +1411,13 @@ fast "fast.marked false: the host has not read the mark yet"
 fast_reset
 pick GITHUB_REF_NAME=feat/urgent-fix POOL_MODE=win
 fast "pinned win, marked"
-# The fast lane goes before max-backlog, slowdown and fill; free slots are said.
+# The fast lane goes before slowdown and fill; free slots are said.
 fast_reset
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
-pick "${marked[@]}" POOL_MAX_BACKLOG=0
-fast "marked, every host full, max-backlog 0"
-pick GITHUB_REF_NAME=main POOL_MAX_BACKLOG=0
-want "unmarked, every host full, max-backlog 0" github
+pick "${marked[@]}"
+fast "marked, every host full"
+pick GITHUB_REF_NAME=main
+want "unmarked, every host full" ubuntu
 fast_reset
 pick "${marked[@]}" POOL_SLOWDOWN=win=10 POOL_HEAVY_JOBS=9
 fast "marked, slowdown would pick ubuntu"
@@ -1327,19 +1454,18 @@ no_mark_read "marked, light only"
 pick "${marked[@]}" POOL_CLASSES=heavy
 fast "marked, heavy only"
 pick "${marked[@]}" POOL_MODE=github
-want "marked, mode github" github
-no_lookup "marked, mode github"
+removed "marked, mode github"
 pick "${marked[@]}" GITHUB_ACTOR='dependabot[bot]'
-want "marked, Dependabot" github
+refused "marked, Dependabot"
 no_lookup "marked, Dependabot"
 runners repo-runners 1 "self-hosted pool-win-heavy prod"
 pick "${marked[@]}"
-want "marked, a production pool runner" github
+refused "marked, a production pool runner"
 no_mark_read "marked, a production pool runner"
 fast_reset
 http var-ubuntu 401
 pick "${marked[@]}"
-want "marked, ubuntu unreadable" github
+refused "marked, ubuntu unreadable"
 no_mark_read "marked, ubuntu unreadable"
 fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
 
@@ -1440,32 +1566,30 @@ apart "light full: a backlog tie of two shorter hosts, prefer win is heavy's: th
 pick POOL_HOSTS=win,ubuntu2,ubuntu POOL_SLOWDOWN=ubuntu=2.2,ubuntu2=2.2
 apart "light full: a backlog tie of two shorter hosts goes to prefer ubuntu" win ubuntu
 rm -f "$tmp/var-ubuntu2.body"
-# max-backlog is for heavy: light still goes to the shorter light backlog.
-var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=2' 'classes.light.queued=1'
-for limit in 0 1; do
-  pick "${w26[@]}" POOL_MAX_BACKLOG=$limit
-  apart "light full, max-backlog $limit: light still queues on ubuntu" win ubuntu
-done
 # mode pool waits on a host that is not accepting (rule 7): a light slot there
 # serves nobody, so light goes to an accepting host, even one without heavy slots.
 reset
 var win status-valid-win-paused.json 10 'classes.light.busy=0'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.slots=0' 'classes.heavy.busy=0'
-pick POOL_MODE=pool
+pick POOL_MODE=pool POOL_PREFER=win
 apart "mode pool waits on paused win, ubuntu accepting with light only" win ubuntu
+cp "$tmp/out" "$tmp/out.pool"
+pick POOL_MODE=auto POOL_PREFER=win
+cmp -s "$tmp/out" "$tmp/out.pool" || fail "auto and pool differ with no candidate"$'\n'"$(cat "$tmp/out")"
+pick POOL_MODE=pool POOL_PREFER=win
 wantr "mode pool, paused win: reason" win \
   "no pool host is accepting (win: paused; ubuntu: no heavy slot): waits on win; light on ubuntu: it has 1 free light slot(s), win is paused"
 var win status-valid-win-accepting.json 500 'classes.light.busy=0'
-pick POOL_MODE=pool
+pick POOL_MODE=pool POOL_PREFER=win
 apart "mode pool waits on stale win, ubuntu accepting with light only" win ubuntu
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.slots=0' 'classes.heavy.busy=0' \
   'classes.light.busy=2' 'classes.light.queued=4'
-pick POOL_MODE=pool
+pick POOL_MODE=pool POOL_PREFER=win
 apart "mode pool, stale win, ubuntu's light slots full: still ubuntu" win ubuntu
 wantr "mode pool, stale win, ubuntu full: reason" win \
   "no pool host is accepting (win: offline (status 500s old); ubuntu: no heavy slot): waits on win; light on ubuntu: light slots full, queued on ubuntu (5 job(s) waiting, this run included; win is offline (status 500s old))"
 var ubuntu status-valid-ubuntu-accepting.json 500 'repos=["example-app"]' 'classes.heavy.slots=0' 'classes.heavy.busy=0'
-pick POOL_MODE=pool
+pick POOL_MODE=pool POOL_PREFER=win
 plain "mode pool, both stale: light waits with heavy" win
 # The fast lane: heavy on the fast label, light by this rule.
 fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
@@ -1590,26 +1714,21 @@ for bad in 0 -1 x 1.5 01 1234567 ' 2x' ２; do
     fail "light-jobs '$bad': no light-jobs error"$'\n'"$out"
   no_lookup "light-jobs '$bad'"
 done
-# Unchanged: a host id, GitHub-hosted heavy, untrusted, production, unreadable, one class.
+# Unchanged: a host id, untrusted, production, unreadable, one class.
 at0226
 pick "${w26[@]}" POOL_MODE=win
 plain "02:26, pinned win" win
 wantr "02:26, pinned win: reason" win "pinned to win (1 free heavy slot(s))"
-at0226 'classes.heavy.busy=5'
-var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.light.busy=0' 'classes.heavy.busy=2'
-pick "${w26[@]}" POOL_MAX_BACKLOG=0
-want "heavy GitHub-hosted, ubuntu light free" github
-[[ "$heavy" == '"ubuntu-latest"' && "$light" == '"ubuntu-latest"' ]] || fail "heavy GitHub-hosted: $(cat "$tmp/out")"
 at0226
 pick "${w26[@]}" GITHUB_ACTOR='dependabot[bot]'
-want "02:26, Dependabot" github
+refused "02:26, Dependabot"
 runners repo-runners 1 "self-hosted pool-ubuntu-light prod"
 pick "${w26[@]}"
-want "02:26, a production pool runner" github
+refused "02:26, a production pool runner"
 at0226
 http var-ubuntu 401
 pick "${w26[@]}"
-want "02:26, ubuntu unreadable" github
+refused "02:26, ubuntu unreadable"
 at0226
 pick "${w26[@]}" POOL_CLASSES=heavy
 plain "02:26, heavy only" win
@@ -1749,12 +1868,6 @@ want_split "split all on win (no slowdown, pool full)" win \
   '["win","win","win"]' \
   "1.0" \
   "pool full, queued on win (3 job(s) waiting, this run included)"
-pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=2
-want_split "split all on win (no slowdown, max-backlog)" github \
-  '["ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
-  '["github","github","github"]' \
-  "1.0" \
-  "pool full: 3 job(s) would wait on win, over max-backlog 2"
 
 # Split without slowdown: fill=prefer fills prefer's free slots first, then greedy finish.
 reset
@@ -1785,63 +1898,28 @@ pick POOL_SPLIT_HEAVY=true POOL_PREFER=win POOL_HEAVY_JOBS=1
 cmp -s "$tmp/out" "$tmp/out.nosplit1" || fail "heavy-jobs=1: split-heavy=true differs from false"$'\n'"$(cat "$tmp/out.nosplit1")"$'\n'"$(cat "$tmp/out")"
 cases=$((cases + 1))
 
-# max-backlog with split-heavy: only when every candidate is full, checking -free + count_h per assigned host.
+# A full pool under split-heavy: the split queues, however long the backlog.
 reset
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
-var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=1'
-# ubuntu has 1 free slot -> max-backlog does not apply even at 0.
-pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win POOL_MAX_BACKLOG=0
-want "split max-backlog ignored when a candidate has room" win
-# Now both hosts are full: win free=-8 (a=13), ubuntu free=0 (a=2) -> split is 8 win (waiting=16), 2 ubuntu (waiting=2).
+# Both hosts are full: win free=-8 (a=13), ubuntu free=0 (a=2) -> split is 8 win (waiting=16), 2 ubuntu (waiting=2).
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
-pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win POOL_MAX_BACKLOG=16
-want_split "split full, max-backlog 16 allows 16 waiting on win" win \
+pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win
+want_split "split full, 16 waiting on win" win \
   '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy","pool-ubuntu-heavy"]' \
   '["win","win","win","win","win","win","win","win","ubuntu","ubuntu"]' \
   "1.0" \
   "split 10 heavy: 8 win (finish 5.0), 2 ubuntu (finish 4.4) (slowdown)"
-pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win POOL_MAX_BACKLOG=15
-want_split "split full, max-backlog 15 sends whole run to github" github \
-  '["ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
-  '["github","github","github","github","github","github","github","github","github","github"]' \
-  "1.0" \
-  "pool full: 16 job(s) would wait on win, over max-backlog 15 (split 10 heavy: 8 win (finish 5.0), 2 ubuntu (finish 4.4) (slowdown))"
-[[ "$heavy" == '"ubuntu-latest"' && "$light" == '"ubuntu-latest"' ]] || fail "split max-backlog fallback: $(cat "$tmp/out")"
-says "split max-backlog fallback" warning "pool full: 16 job(s) would wait on win, over max-backlog 15"
-# Non-primary host (ubuntu) exceeds max-backlog while primary host (win) stays under it:
 # win (slots=2, busy=2, queued=0 -> free=0, a=2), ubuntu (slots=5, busy=5, queued=3 -> free=-3, a=8),
 # 3 jobs, prefer win, no slowdown -> [win, win, ubuntu] (win waiting=2, ubuntu waiting=4).
 reset
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=0'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=3'
-pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=4
-want_split "split full, non-primary host at max-backlog 4 allows [win,win,ubuntu]" win \
+pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win
+want_split "split full, no slowdown: [win,win,ubuntu]" win \
   '["pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
   '["win","win","ubuntu"]' \
   "1.0" \
   "split 3 heavy: 2 win (finish 2.0), 1 ubuntu (finish 2.0)"
-pick POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=3
-want_split "split full, non-primary host over max-backlog 3 sends whole run to github" github \
-  '["ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
-  '["github","github","github"]' \
-  "1.0" \
-  "pool full: 4 job(s) would wait on ubuntu, over max-backlog 3 (split 3 heavy: 2 win (finish 2.0), 1 ubuntu (finish 2.0))"
-# Nested github-heavy array fallback with slowdown when ubuntu exceeds max-backlog.
-# win s=2, busy=2, queued=1 (free=-1, a=3, f=2.0); ubuntu s=2, busy=2, queued=3 (free=-3, a=5, f=1.0); N=3:
-# k=1: ubuntu (3.0 < 4.0, a=6, c=1); k=2: win (4.0 == 4.0 -> prefer win, a=4, c=1); k=3: ubuntu (4.0 < 6.0, a=7, c=2).
-# Result: ubuntu count=2 (waiting=5), win count=1 (waiting=2). max-backlog=4 -> ubuntu (5 > 4) triggers fallback.
-var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
-var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=3'
-pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=win=2.0 POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=4 \
-  POOL_GITHUB_HEAVY='["ubuntu-24.04", "x"]'
-want_split "split full, nested github-heavy array fallback on max-backlog" github \
-  '[["ubuntu-24.04","x"],["ubuntu-24.04","x"],["ubuntu-24.04","x"]]' \
-  '["github","github","github"]' \
-  "1.0" \
-  "pool full: 5 job(s) would wait on ubuntu, over max-backlog 4 (split 3 heavy: 2 ubuntu (finish 4.0), 1 win (finish 4.0) (slowdown))"
-# mode=pool ignores max-backlog under split-heavy.
-pick POOL_MODE=pool POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=win=2.0 POOL_HEAVY_JOBS=3 POOL_PREFER=win POOL_MAX_BACKLOG=0
-want "split full, mode pool ignores max-backlog" ubuntu
 
 # Fast lane takes precedence over split-heavy: all N jobs get the fast label.
 fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
@@ -1920,12 +1998,6 @@ want_split "split-heavy: fixed mode ubuntu does not split" ubuntu \
   '["ubuntu","ubuntu"]' \
   "2.2" \
   "pinned to ubuntu (2 free heavy slot(s))"
-pick POOL_MODE=github POOL_SPLIT_HEAVY=true POOL_HEAVY_JOBS=2
-want_split "split-heavy: mode github does not split" github \
-  '["ubuntu-latest","ubuntu-latest"]' \
-  '["github","github"]' \
-  "1.0" \
-  "mode github, no lookup"
 pick POOL_CLASSES=light POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=3
 want "split-heavy: light-only workflow does not split" win
 # Rule 9 still moves light off runner when heavy is split.
@@ -2251,8 +2323,6 @@ pick POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=0
 want_split "single-job max-overflow-per-run=0 keeps job on full win when ubuntu has room" win \
   '["pool-win-heavy"]' '["win"]' "1.0" \
   "queued on win (1 job(s) waiting, this run included; overflow capped)"
-pick POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=0 POOL_MAX_BACKLOG=0
-want "single-job max-overflow-per-run=0 with non-full pool does not trigger max-backlog" win
 pick POOL_PREFER=win POOL_MAX_OVERFLOW_PER_RUN=1
 want_split "single-job max-overflow-per-run=1 allows overflow to ubuntu" ubuntu \
   '["pool-ubuntu-heavy"]' '["ubuntu"]' "1.0" \
@@ -2393,39 +2463,19 @@ want_split "prefer unavailable: zero overflow caps disabled (whole-run), all 4 g
   '["ubuntu","ubuntu","ubuntu","ubuntu"]' \
   "2.2" \
   "ubuntu finish 8.8 (slowdown)"
-# Prefer unavailable + max-backlog still falls back to GitHub-hosted when remaining candidate exceeds max-backlog.
-# (ubuntu still busy=2, queued=1 -> free=-1, +4 jobs = 5 waiting.)
-pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win \
-  POOL_MAX_OVERFLOW_PER_RUN=0 POOL_MAX_OVERFLOW_AHEAD=0 POOL_MAX_BACKLOG=4
-want_split "prefer unavailable + max-backlog 4 falls back to github" github \
-  '["ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
-  '["github","github","github","github"]' \
-  "1.0" \
-  "pool full: 5 job(s) would wait on ubuntu, over max-backlog 4 (ubuntu finish 8.8 (slowdown))"
 
-# max-backlog invariant with caps: capping overflow pushes more waiting jobs onto prefer, triggering fallback.
+# Capping overflow pushes more waiting jobs onto prefer; they queue there.
 reset
 var win status-valid-win-accepting.json 10 'classes.heavy.slots=5' 'classes.heavy.busy=5' 'classes.heavy.queued=8'
 var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2'
 # Uncapped: 8 win (waiting=16), 2 ubuntu (waiting=2). With max-overflow-per-run=1: 9 win (waiting=17), 1 ubuntu (waiting=1).
 pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
-  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_BACKLOG=17
-want_split "max-overflow-per-run=1, max-backlog 17 allows 17 waiting on win" win \
+  POOL_MAX_OVERFLOW_PER_RUN=1
+want_split "max-overflow-per-run=1, 17 waiting on win" win \
   '["pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-win-heavy","pool-ubuntu-heavy"]' \
   '["win","win","win","win","win","win","win","win","win","ubuntu"]' \
   "1.0" \
   "split 10 heavy: 9 win (finish 5.0), 1 ubuntu (finish 4.4) (slowdown)"
-pick POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
-  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_BACKLOG=16
-want_split "max-overflow-per-run=1, max-backlog 16 sends whole run to github" github \
-  '["ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest","ubuntu-latest"]' \
-  '["github","github","github","github","github","github","github","github","github","github"]' \
-  "1.0" \
-  "pool full: 17 job(s) would wait on win, over max-backlog 16 (split 10 heavy: 9 win (finish 5.0), 1 ubuntu (finish 4.4) (slowdown))"
-# mode=pool ignores max-backlog even with overflow caps.
-pick POOL_MODE=pool POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=10 POOL_PREFER=win \
-  POOL_MAX_OVERFLOW_PER_RUN=1 POOL_MAX_BACKLOG=0
-want "max-overflow-per-run=1, mode pool ignores max-backlog" win
 
 # Fast lane takes precedence over split-heavy and both overflow caps (including 0).
 fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
