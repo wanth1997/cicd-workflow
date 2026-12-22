@@ -35,19 +35,31 @@ writes each host's version 1 JSON document to a variable named
 
 ### `pool-pick`
 
-Run it in a job on a GitHub-hosted runner, so it also runs when the pool is
-offline; the other jobs read its outputs with `fromJSON`:
+It picks the pool host for a run's jobs. The jobs run there or wait there, or
+the step fails; it never picks a GitHub-hosted runner. When the whole pool is
+offline, runs wait or fail until it is back. Run it in a light job on the pool;
+the other jobs read its outputs with `fromJSON`:
 
 ```yaml
 jobs:
   pick:
-    runs-on: ubuntu-latest
+    # A run that must not reach the pool asks for pool-refused, which no runner has.
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request_target'
+      || (startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository)
+      || (github.event_name == 'workflow_run'
+      && (github.event.repository.visibility != 'private'
+      || github.event.workflow_run.head_repository.full_name != github.repository))
+      || github.actor == 'dependabot[bot]' || github.triggering_actor == 'dependabot[bot]'
+      || (github.event.repository.visibility != 'private' && github.event.repository.visibility != 'internal'))
+      && 'pool-refused' || 'pool-ubuntu-light' }}
     outputs:
       runs_on_heavy: ${{ steps.pick.outputs.runs_on_heavy }}
       runs_on_light: ${{ steps.pick.outputs.runs_on_light }}
     steps:
       - id: pick
-        uses: wanth1997/cicd-workflow/.github/actions/pool-pick@476af6b645a35bd8f636d81073943cbe23fb5fd1
+        uses: wanth1997/cicd-workflow/.github/actions/pool-pick@<full commit SHA>
         with:
           mode: ${{ vars.POOL_RUNNER }}
           token: ${{ secrets.POOL_PICK_TOKEN }}
@@ -60,53 +72,69 @@ jobs:
       - run: echo "Running on $RUNNER_NAME"
 ```
 
-The action validates its inputs first. An unknown mode fails the step.
-For valid inputs it applies these rules in order.
+A failed step says why in an error annotation and the job summary, and writes
+no output. Jobs that need the pick are then skipped, and GitHub counts a
+skipped required check as passed. Make the required check a job with
+`if: always()` that fails unless `needs.pick.result` and the results of the
+jobs it covers are `success`.
 
-1. Untrusted runs are GitHub-hosted, whatever the mode, with no lookup: a
+Trust is decided twice. The `runs-on` of the pick job is the first layer: it
+is evaluated before a runner is assigned, so an untrusted run asks for the
+label `pool-refused` and reaches no runner. Never give a runner that label.
+The job stays queued until GitHub fails it. Do not use `if:` for this, because
+a skipped required check counts as passed. The action's own check, rule 1, is
+the second layer: it runs when the pick job has already started, so it cannot
+replace the first. Give every job that can start without a successful pick,
+such as the `if: always()` check above, the same `runs-on` condition: without
+it that job reaches the pool on an untrusted run too. List only the
+repositories that need the pool in the runner group.
+
+The action warns about every deprecated input that is set, then validates its
+inputs. An unknown mode fails the step, and so does `github`, which was
+removed. For valid inputs it applies these rules in order.
+
+1. An untrusted run fails the step, whatever the mode, with no lookup: a
    `pull_request*` run whose head repository is not this repository (or is
-   unknown), an actor or triggering actor `dependabot[bot]`, the events
-   `pull_request_target` and `workflow_run`, a public repository, and a
-   repository whose visibility is unknown.
-2. Mode `github` selects GitHub-hosted without a lookup. For a pool lookup,
-   an empty or invalid `runner-group-id` also selects GitHub-hosted immediately.
-3. A status it cannot read sends the run to GitHub-hosted, fixed modes too:
-   an empty token, a failed request or a non-2xx answer, JSON it cannot read,
-   a `v` other than 1, a field it uses with the wrong type. Fields it does
-   not know are ignored. `auto` and `pool` read hosts in order and stop at
-   the first unreadable status. A fixed host mode reads only that host.
+   unknown), a `workflow_run` run whose triggering run's head repository is
+   not this repository (or is unknown), a `workflow_run` run in a repository
+   that is not private (`internal` is enough for the other events only), the
+   event `pull_request_target`, an actor or triggering actor
+   `dependabot[bot]`, a public repository, and a repository whose visibility
+   is unknown.
+2. An empty or invalid `runner-group-id` fails the step, with no lookup.
+3. A status it cannot read fails the step, fixed modes too: an empty token, a
+   failed request or a non-2xx answer, JSON it cannot read, a `v` other than
+   1, a field it uses with the wrong type. Fields it does not know are
+   ignored. `auto` and `pool` read hosts in order and stop at the first
+   unreadable status. A fixed host mode reads only that host.
 4. Production labels: a runner in this repository's runner list, or in the
    runner group `runner-group-id` of the repository's organization, with a
-   `pool-*` label and a label containing `prod` (any case) sends the run to
-   GitHub-hosted. So does a runner list it cannot read in full (up to 5
-   pages of 100 per list). A pool pick requires both lists to pass. The
-   action stops at the first problem.
+   `pool-*` label and a label containing `prod` (any case) fails the step.
+   So does a runner list it cannot read in full (up to 5 pages of 100 per
+   list). Every pick requires both lists to pass. The action stops at the
+   first problem.
 5. Candidates have a status age of at most 120 seconds, measured from the
    variable's `updated_at` to the API response's `Date` (the pick runner's
    clock is the fallback). The state is `accepting`, `repos` contains the
    repository name without its owner (case-insensitive), and every requested
    class has at least one configured slot.
-6. `auto`: the candidate with the most free slots (`slots − busy − queued`)
+6. `auto` and `pool`: the candidate with the most free slots (`slots − busy − queued`)
    of the main class (`heavy` when `classes` has it, else `light`); a tie
    goes to `prefer`, then to the order of `hosts`. With `fill: prefer`,
    `prefer` takes the run whenever it is a candidate with a free slot of the
    main class (the reason ends in `(fill prefer)`); only when it is full, or
    not a candidate, does the run go to the candidate with the most free
    slots. When every candidate is full the run queues on the one with the
-   fewest waiting jobs (a tie goes to `prefer`), whatever `fill` is; with
-   `max-backlog: N` it goes to GitHub-hosted instead once more than N jobs,
-   this run included, would wait there. No candidate: GitHub-hosted, and the
-   warning names each host's reason (offline and for how long, paused, held,
-   draining, repo not in repos, no slot of a class).
+   fewest waiting jobs (a tie goes to `prefer`), whatever `fill` is and
+   however many jobs wait. With no candidate the jobs wait (rule 7).
    With `slowdown` set, `fill` is not used: each candidate's finish is
    `ceil((busy + queued + heavy-jobs) / slots) × factor` on the main class,
    and the smallest finish takes the run (a tie goes to `prefer`, then to
    the order of `hosts`), whether or not that host has a free slot. The
    reason lists every candidate's finish, best first, for example
-   `ubuntu finish 11.0 < win 14.0 (slowdown)`. `max-backlog` still applies
-   only when every candidate is full, to the jobs that would wait on the
-   host picked. A valid host id in `slowdown` that is not listed in `hosts`
-   is ignored with a warning rather than failing the step.
+   `ubuntu finish 11.0 < win 14.0 (slowdown)`. A valid host id in `slowdown`
+   that is not listed in `hosts` is ignored with a warning rather than
+   failing the step.
    With `split-heavy: "true"` (`heavy` in `classes` and `heavy-jobs > 1`),
    each heavy job is assigned greedily to the candidate with the smallest
    single-job finish `ceil((busy + queued + assigned + 1) / slots) × factor`
@@ -116,12 +144,9 @@ For valid inputs it applies these rules in order.
    first (`(factor, host != prefer, hosts order)`), so callers can place
    longer critical-path jobs at low indices and let shorter jobs overflow
    first. `runner` is the host with the most heavy jobs (tie to `prefer`,
-   then `hosts`), and `runs_on_heavy` is `runs_on_heavy_jobs[0]`. When every
-   candidate is full in mode `auto`, `max-backlog` checks
-   `-free + assigned` on every host that received jobs and sends the entire
-   run to GitHub-hosted if any exceeds `max-backlog`. With `split-heavy`
-   empty or `"false"`, or `heavy-jobs` equal to `1`, all heavy jobs go to
-   one host as before.
+   then `hosts`), and `runs_on_heavy` is `runs_on_heavy_jobs[0]`. With
+   `split-heavy` empty or `"false"`, or `heavy-jobs` equal to `1`, all heavy
+   jobs go to one host as before.
    In `auto` and `pool` heavy picks (`heavy` in `classes`) when `prefer` is
    a candidate (fresh, `accepting`, serves the repository, and has slots for
    every requested class), optional non-negative integers (`0` allowed,
@@ -136,14 +161,18 @@ For valid inputs it applies these rules in order.
    hosts that cannot take the run within both limits are excluded and the
    run stays on `prefer` if none qualify. Both caps are disabled when
    `prefer` is unavailable.
-7. Fixed modes. A host id: that host even when it is offline, paused, held
-   or draining (the jobs wait; a warning says so), as long as its status is
-   readable, it lists this repository and it has a slot of every class;
-   otherwise GitHub-hosted. `pool`: like `auto` among the accepting hosts but
-   ignores `max-backlog`. When there are no candidates, it selects the first
-   host that lists the repository and has a configured slot for each requested
-   class, considering `prefer` first and then the remaining hosts in order.
-   If none qualify, it selects GitHub-hosted.
+7. Waiting. A host can serve the run when it lists this repository and has a
+   configured slot of every requested class; `classes.heavy.slots` of 0 still
+   counts, because an `xl` job may borrow the heavy slots for a while.
+   `auto` and `pool` with no candidate: the jobs wait on `prefer` whenever it
+   can serve the run, also while its heavy slots are 0, otherwise on the first
+   of `hosts` that can. A warning names each host's
+   reason (offline and for how long, paused, held, draining, repo not in
+   repos, no slot of a class). A host id as `mode` is fixed: the jobs wait on
+   that host even when it is offline, paused, held or draining, and a warning
+   says so. When no host (or not the fixed one) can serve the run, its jobs
+   would never start, so the step fails. GitHub fails a job that has waited
+   24 hours for a runner.
 8. Fast lane. The status repository's variable `POOL_FAST_LANE` may mark one
    branch of one repository (`{"v": 1, "repo", "branch", "since", "until",
    "said"}`, `repo` a repository of the status repository's owner). The
@@ -155,7 +184,7 @@ For valid inputs it applies these rules in order.
    expression) goes to such a
    host even when its heavy slots are full (the pool runs it next), also
    when `classes.heavy.slots` is 0 because an `xl` job borrows them, ahead
-   of `split-heavy`, `max-backlog`, `slowdown` and `fill`. Its `runs_on_heavy`
+   of `split-heavy`, `slowdown` and `fill`. Its `runs_on_heavy`
    and every entry of `runs_on_heavy_jobs` are that status's `fast.label`
    (`pool-<host>-heavy-fast`); `runs_on_light` follows rule 9. Anything else
    keeps the pick of rules 6 and 7: a
@@ -167,8 +196,7 @@ For valid inputs it applies these rules in order.
    Unknown fields are ignored. The reason starts with `fast lane:`, and a
    `pool-pick fast lane:` line says why the mark was or was not used. The
    words of `said` are never printed.
-9. Light host. When the run uses both classes, its heavy jobs are on a pool
-   host (rules 6 to 8, the fast lane included) and `mode` is not a host id,
+9. Light host. When the run uses both classes and `mode` is not a host id,
    the light jobs stay on that host while it is fresh, accepting and has at
    least `light-jobs` (n, 1 when empty) free light slots. The other hosts
    that may take them are fresh, accept, list this repository and have
@@ -182,28 +210,27 @@ For valid inputs it applies these rules in order.
    jobs' host they go to such a host with a free light slot, the most free
    first, with the same tie-break. When every light slot is taken
    they go to such a host with fewer waiting light jobs than the heavy jobs'
-   host, the fewest first, and a tie keeps them with heavy. When `pool` waits on a host that
+   host, the fewest first, and a tie keeps them with heavy. When heavy waits on a host that
    is stale or not accepting (rule 7), its light slots serve nobody: light
-   goes to such a host whenever there is one, the most free first. `fill`,
-   `slowdown` and `max-backlog` do not apply to light. When the light jobs
+   goes to such a host whenever there is one, the most free first. `fill`
+   and `slowdown` do not apply to light. When the light jobs
    move, the reason ends with `; light on <host>: ...`, for example
    `win has 1 free heavy slot(s) (fill prefer); light on ubuntu: it has 2 free light slot(s), win none`.
    When they stay, every output and line is what it was before this rule.
-   Heavy on GitHub-hosted keeps light there; a run with one class is picked
-   by rule 6 alone.
+   A run with one class is picked by rules 6 and 7 alone.
 
 The pick is only made when the pick job starts: "Re-run failed jobs" keeps
 it, "Re-run all jobs" picks again.
 
 | input | default | meaning |
 |---|---|---|
-| `mode` | `auto` when empty | `auto`, `pool`, `github`, or a host id from `hosts` |
-| `token` | empty | read-only token (below); empty means GitHub-hosted |
-| `status-repo` | none, required unless `mode` is `github` | `owner/name` of the status repository |
+| `mode` | `auto` when empty | `auto`, `pool` (the same as `auto`), or a host id from `hosts`; `github` was removed and fails the step |
+| `token` | empty | read-only token (below); empty fails the step |
+| `status-repo` | none, required | `owner/name` of the status repository |
 | `hosts` | `win,ubuntu` | host ids to read, `POOL_STATUS_<HOST>` each; any lowercase id (`^[a-z][a-z0-9]*$`) except `auto`, `pool` and `github`, no fixed list |
 | `classes` | `heavy,light` | classes the workflow uses |
-| `github-heavy`, `github-light` | `ubuntu-latest` | GitHub-hosted `runs-on`: a label or a JSON array of labels |
-| `prefer` | `ubuntu` if listed, otherwise the first of `hosts` | Wins ties and takes the first free slot with `fill: prefer`. See rule 7 for fixed-mode eligibility. |
+| `github-heavy`, `github-light` | empty | Deprecated: ignored with a warning, whatever the value; the next minor version removes them |
+| `prefer` | `ubuntu` if listed, otherwise the first of `hosts` | Wins ties and takes the first free slot with `fill: prefer`. Also the host the jobs wait on when none is accepting (rule 7). |
 | `fill` | `spread` when empty | `spread`: most free slots first; `prefer`: `prefer` first while it has a free slot (rule 6); not used when `slowdown` is set; anything else fails the step |
 | `slowdown` | empty | Empty: `fill` decides (rule 6). `<host>=<factor>[,<host>=<factor>]`: each host a distinct valid host id (not `auto`, `pool` or `github`), factor a decimal from 1.0 to 10.0 with at most two decimal places, a host not listed is 1.0; `auto` and `pool` pick the smallest finish (rule 6). A valid host id not in `hosts` is ignored with a warning. Usually `vars.POOL_SLOWDOWN`. Anything else fails the step. |
 | `heavy-jobs` | `1` when empty | Main-class jobs this run expects, a positive integer (up to six digits); used by `slowdown` and `split-heavy`, and sets the length of `runs_on_heavy_jobs` and `heavy_runners`. Anything else fails the step. |
@@ -211,19 +238,20 @@ it, "Re-run all jobs" picks again.
 | `max-overflow-per-run` | empty | Empty: unlimited. Non-negative integer (up to six digits): in `auto` or `pool` heavy picks when `prefer` is available, caps how many heavy jobs in one run may overflow to non-`prefer` hosts (`0` keeps all heavy jobs on `prefer`; indivisible runs stay on `prefer` when `heavy-jobs` exceeds the limit; rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
 | `max-overflow-ahead` | empty | Empty: unlimited. Non-negative integer (up to six digits): in `auto` or `pool` heavy picks when `prefer` is available, caps how many queued heavy jobs may be waiting ahead on a non-`prefer` host before placement (`max(0, busy + queued + assigned − slots) ≤ N`; running jobs occupying slots do not count; rule 6). Disabled when `prefer` is unavailable. Anything else fails the step. |
 | `light-jobs` | `1` | Light jobs this run has, a positive integer (up to six digits; empty is 1); used only by rule 9. Anything else fails the step. |
-| `max-backlog` | empty | An empty input allows unlimited queuing. With a limit of N (up to six decimal digits), `auto` selects GitHub-hosted if more than N jobs would wait, including this run. |
-| `runner-group-id` | none, required for a pool pick | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID selects GitHub-hosted. |
+| `max-backlog` | empty | Deprecated: ignored with a warning, whatever the value; a full pool always queues. The next minor version removes it |
+| `runner-group-id` | none, required | Organization runner group ID, 1–13 decimal digits with a nonzero first digit. A missing or invalid ID fails the step. |
 | `pr-head-repo` | `github.event.pull_request.head.repo.full_name` | head repository of a pull request |
-| `repository-visibility` | `github.event.repository.visibility` | `private` and `internal` are trusted |
+| `workflow-run-head-repo` | `github.event.workflow_run.head_repository.full_name` | head repository of the run that triggered a `workflow_run` run |
+| `repository-visibility` | `github.event.repository.visibility` | `private` is trusted, `internal` too except for a `workflow_run` run; anything else fails the step |
 
 | output | meaning |
 |---|---|
-| `runner` | `win`, `ubuntu`, ... or `github`: the heavy jobs' host when the run uses heavy (with `split-heavy` across multiple hosts, the host with the most heavy jobs, tie to `prefer`), else the light jobs' host |
-| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, the fast lane's `"pool-<host>-heavy-fast"` for heavy (rule 8), `runs_on_heavy_jobs[0]` with `split-heavy`, or the GitHub-hosted value; `runs_on_light` may name another host than `runner` (rule 9) |
+| `runner` | `win`, `ubuntu`, ...: the heavy jobs' host when the run uses heavy (with `split-heavy` across multiple hosts, the host with the most heavy jobs, tie to `prefer`), else the light jobs' host |
+| `runs_on_heavy`, `runs_on_light` | JSON for `runs-on`: `"pool-<host>-<class>"`, the fast lane's `"pool-<host>-heavy-fast"` for heavy (rule 8), or `runs_on_heavy_jobs[0]` with `split-heavy`; `runs_on_light` may name another host than `runner` (rule 9) |
 | `reason` | one line: why |
-| `runs_on_heavy_jobs` | JSON array of `runs-on` values, length `heavy-jobs`, ordered fastest host first (`(factor, host != prefer, hosts order)`); nested arrays when `github-heavy` is a JSON array |
-| `heavy_runners` | JSON array of host ids (or `"github"`), length `heavy-jobs`, aligned with `runs_on_heavy_jobs` |
-| `heavy_slowdown` | decimal string slowdown factor of `runner` (e.g. `"1.0"`, `"2.2"`); `"1.0"` for `github` or when `slowdown` is unset |
+| `runs_on_heavy_jobs` | JSON array of `runs-on` values, length `heavy-jobs`, ordered fastest host first (`(factor, host != prefer, hosts order)`) |
+| `heavy_runners` | JSON array of host ids, length `heavy-jobs`, aligned with `runs_on_heavy_jobs` |
+| `heavy_slowdown` | decimal string slowdown factor of `runner` (e.g. `"1.0"`, `"2.2"`); `"1.0"` when `slowdown` is unset |
 
 #### Overflow with `slowdown`
 
@@ -235,7 +263,17 @@ as long on `ubuntu` as on `win`:
 ```yaml
 jobs:
   pick:
-    runs-on: ubuntu-latest
+    # A run that must not reach the pool asks for pool-refused, which no runner has.
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request_target'
+      || (startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository)
+      || (github.event_name == 'workflow_run'
+      && (github.event.repository.visibility != 'private'
+      || github.event.workflow_run.head_repository.full_name != github.repository))
+      || github.actor == 'dependabot[bot]' || github.triggering_actor == 'dependabot[bot]'
+      || (github.event.repository.visibility != 'private' && github.event.repository.visibility != 'internal'))
+      && 'pool-refused' || 'pool-ubuntu-light' }}
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
       runs_on_heavy: ${{ steps.pick.outputs.runs_on_heavy }}
@@ -278,7 +316,17 @@ offline or stops accepting):
 ```yaml
 jobs:
   pick:
-    runs-on: ubuntu-latest
+    # A run that must not reach the pool asks for pool-refused, which no runner has.
+    runs-on: >-
+      ${{ (github.event_name == 'pull_request_target'
+      || (startsWith(github.event_name, 'pull_request')
+      && github.event.pull_request.head.repo.full_name != github.repository)
+      || (github.event_name == 'workflow_run'
+      && (github.event.repository.visibility != 'private'
+      || github.event.workflow_run.head_repository.full_name != github.repository))
+      || github.actor == 'dependabot[bot]' || github.triggering_actor == 'dependabot[bot]'
+      || (github.event.repository.visibility != 'private' && github.event.repository.visibility != 'internal'))
+      && 'pool-refused' || 'pool-ubuntu-light' }}
     outputs:
       runs_on_heavy_jobs: ${{ steps.pick.outputs.runs_on_heavy_jobs }}
       heavy_runners: ${{ steps.pick.outputs.heavy_runners }}
@@ -308,8 +356,11 @@ jobs:
 ```
 
 The step writes the pick line `pool-pick: <mode> picks <runner>: <reason>`
-whole into a notice (a warning for a fallback or a host that is not ready)
-and into the job summary; reports read it from the annotation. One
+whole into a notice (a warning when the jobs wait for a host that is not
+ready) and into the job summary; reports read it from the annotation. A
+refusal is the error `pool-pick: <mode> fails: <reason>` in the same places.
+An invalid input, the removed mode `github` included, is an error that names
+the input, also in both places. One
 `pool-pick detail:` log line per host shows its state, status age and slots.
 
 The token needs read access to the status repository's Actions variables,
