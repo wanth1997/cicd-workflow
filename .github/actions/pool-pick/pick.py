@@ -17,6 +17,9 @@ Rules, in order:
    checked.
 3. A status that cannot be read fails the step, fixed modes included: no
    token, a failed request, JSON it cannot read, a `v` it does not know.
+   A request of rule 3 or 4 that GitHub refuses for its rate limit is sent
+   again when the limit ends ("Rate limit" below); one that still fails is a
+   failed request: a limit never skips a status or a runner list.
 4. A runner of this repository or of its runner group (runner-group-id)
    with a pool-* label and a label containing "prod" fails the step, and so
    does a runner list it cannot read in full. Without a valid
@@ -88,6 +91,19 @@ Rules, in order:
    "; light on <host>: ..." when light moves, and nothing changes when it
    stays.
 
+Rate limit. A 403 or 429 answer is a rate limit when x-ratelimit-remaining
+is 0, retry-after is a number of seconds, the status is 429, or the answer's
+message names a rate limit; any other 403 (a missing permission) fails at
+once. The wait is until x-ratelimit-reset (remaining 0) or for retry-after,
+the longer when both apply, and at least 5 seconds, doubled with each wait of
+the pick, so repeats are never a tight loop. The same request is then sent
+again, after one notice. All waits of one pick add up to at most
+MAX_WAIT_SECONDS; one that would pass it is not begun: the step fails and
+says when the limit ends. Without a usable header there is no wait: the step
+fails. A status read before a wait is read again after it, so rule 5 never
+judges an old one. The fast lane's mark (rule 8) is never waited for: a
+limit there is a failed read, no mark.
+
 The token reaches curl on stdin only (`--header @-`); neither the token, the
 responses nor their headers are printed. It is removed from the environment
 of every process this script starts.
@@ -102,6 +118,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 STALE_SECONDS = 120
 CLASSES = ("heavy", "light")
@@ -138,6 +155,12 @@ MARK_SAID_MAX = 200
 FAST_LABEL_RE = re.compile(r"pool-[a-z0-9]+-heavy-fast")
 PER_PAGE = 100
 MAX_PAGES = 5
+# Rate limit waits of one pick, added up. The pick holds a light slot while it
+# sleeps, so it sits out a secondary limit (usually about a minute) or the end
+# of the hourly window, not a whole hour.
+MAX_WAIT_SECONDS = 300
+MIN_WAIT_SECONDS = 5            # the first wait's minimum; doubles with each wait
+RESET_SKEW_SECONDS = 60         # a reset further in the past than this is not usable
 
 
 class InputError(Exception):
@@ -146,6 +169,16 @@ class InputError(Exception):
 
 class Unreadable(Exception):
     pass
+
+
+class RateLimited(Unreadable):
+    """GitHub's rate limit refused the request. seconds: until it ends, by the
+    answer's headers, or None when they do not say; now: the answer's time."""
+
+    def __init__(self, status, seconds, now):
+        super().__init__(f"GitHub API rate limit exceeded (HTTP {status})")
+        self.seconds = seconds
+        self.now = now
 
 
 class Refused(Exception):
@@ -313,9 +346,40 @@ class Client:
         self.base = (env("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
         self.tmp = tempfile.mkdtemp(prefix="pool-pick.", dir=env("RUNNER_TEMP") or None)
         self.env = {k: v for k, v in os.environ.items() if k != "POOL_PICK_TOKEN"}
+        self.waits = 0    # rate limit waits so far, and their seconds together
+        self.waited = 0
 
-    def get(self, path):
-        """GET path -> (parsed JSON, GitHub's Date or None). Raises Unreadable."""
+    def get(self, path, wait=True):
+        """GET path -> (parsed JSON, GitHub's Date or None). Raises Unreadable.
+
+        A rate limit is waited out within the pick's budget, unless wait is false."""
+        while True:
+            try:
+                return self.request(path)
+            except RateLimited as exc:
+                if not wait:
+                    raise
+                self.wait_out(exc)
+
+    def wait_out(self, limit):
+        """Sleep until the rate limit ends, or raise Unreadable when that is unknown or too late."""
+        if limit.seconds is None:
+            raise Unreadable(f"{limit}, not a fault in the code: GitHub did not say when it ends; "
+                             "re-run all jobs later") from None
+        seconds = max(limit.seconds, MIN_WAIT_SECONDS * 2 ** self.waits)
+        end = (limit.now + datetime.timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        if self.waited + seconds > MAX_WAIT_SECONDS:
+            raise Unreadable(f"{limit}, not a fault in the code: it ends at {end}, re-run all jobs after that "
+                             f"(a pick waits at most {MAX_WAIT_SECONDS}s in all, {self.waited}s used)") from None
+        self.waits += 1
+        self.waited += seconds
+        # Flushed: the log must say why the step stands still while it does.
+        print(f"::notice title=pool-pick::{limit}: waiting {seconds}s, until {end}, then asking again "
+              f"({self.waited}s of at most {MAX_WAIT_SECONDS}s in this pick)", flush=True)
+        time.sleep(seconds)
+
+    def request(self, path):
+        """One GET, as get() without the waits. Raises RateLimited or another Unreadable."""
         body = os.path.join(self.tmp, "body")
         head = os.path.join(self.tmp, "head")
         for name in (body, head):
@@ -336,6 +400,11 @@ class Client:
         if proc.returncode != 0:
             raise Unreadable(f"request failed (curl exit {proc.returncode})")
         status = proc.stdout.strip()
+        headers = response_headers(head)
+        if status in ("403", "429"):
+            limit = rate_limit(status, headers, body)
+            if limit:
+                raise limit
         if not re.fullmatch(r"2[0-9][0-9]", status):
             raise Unreadable(f"request failed (HTTP {one_line(status, 10) or 'no status'})")
         try:
@@ -343,24 +412,54 @@ class Client:
                 data = json.load(f)
         except (OSError, ValueError, RecursionError):
             raise Unreadable("response is not json") from None
-        return data, response_date(head)
+        return data, response_date(headers)
 
 
-def response_date(path):
+def response_headers(path):
+    """The answer's headers by lowercase name; the last of a repeated one."""
     try:
         with open(path, encoding="latin-1") as f:
             lines = f.read().splitlines()
     except OSError:
+        return {}
+    pairs = (line.partition(":") for line in lines)
+    return {name.strip().lower(): value.strip() for name, colon, value in pairs if colon}
+
+
+def response_date(headers):
+    try:
+        when = email.utils.parsedate_to_datetime(headers["date"])
+    except (KeyError, TypeError, ValueError):
         return None
-    for line in reversed(lines):
-        name, _, value = line.partition(":")
-        if name.strip().lower() == "date":
-            try:
-                when = email.utils.parsedate_to_datetime(value.strip())
-            except (TypeError, ValueError):
-                return None
-            return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
-    return None
+    return when if when.tzinfo else when.replace(tzinfo=datetime.timezone.utc)
+
+
+def rate_limit(status, headers, body):
+    """The RateLimited of a 403 or 429 answer, or None when it is another refusal."""
+    now = (response_date(headers) or datetime.datetime.now(datetime.timezone.utc)).astimezone(datetime.timezone.utc)
+    retry_after, reset = (int(text) if re.fullmatch(r"[0-9]{1,10}", text) else None
+                          for text in (headers.get("retry-after", ""), headers.get("x-ratelimit-reset", "")))
+    used_up = headers.get("x-ratelimit-remaining") == "0"
+    if not (status == "429" or used_up or retry_after is not None or names_rate_limit(body)):
+        return None
+    ends = []   # seconds from now; None for a header that applies but cannot be used
+    if "retry-after" in headers:
+        ends.append(retry_after)
+    if used_up:
+        left = None if reset is None else reset - int(now.timestamp())
+        ends.append(left if left is not None and left >= -RESET_SKEW_SECONDS else None)
+    return RateLimited(status, None if not ends or None in ends else max(ends), now)
+
+
+def names_rate_limit(path):
+    """Whether the refusal's message names a rate limit: a secondary one may have no header that does."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return False
+    message = data.get("message") if isinstance(data, dict) else None
+    return isinstance(message, str) and "rate limit" in message.lower()
 
 
 def parse_time(text):
@@ -433,7 +532,26 @@ def read_host(client, cfg, host):
         "free": free,
         "note": one_line(doc.get("reason", ""), 200),
         "fast": fast_label(doc, host),
+        "waited": client.waited,   # the pick's rate limit waits before this read
     }
+
+
+def read_hosts(client, cfg, known=()):
+    """The status of every host the mode reads, in order. A host in known is kept
+    unless the pick has waited for a rate limit since: it is then read again.
+    It ends: another round takes another wait, and the waits are bounded."""
+    names = [cfg["mode"]] if cfg["mode"] in cfg["hosts"] else cfg["hosts"]
+    read = {h["host"]: h for h in known}
+    while True:
+        old = [n for n in names if n not in read or read[n]["waited"] != client.waited]
+        if not old:
+            return [read[n] for n in names]
+        for name in old:
+            read.pop(name, None)
+            try:
+                read[name] = read_host(client, cfg, name)
+            except Unreadable as exc:
+                raise Refused(f"status unreadable: {exc}", [read[n] for n in names if n in read]) from None
 
 
 def fast_label(doc, host):
@@ -497,9 +615,10 @@ def read_mark(text, now):
 
 
 def fetch_mark(client, cfg):
-    """(mark, why) from the status repo's POOL_FAST_LANE. Never raises: a failed read is no mark."""
+    """(mark, why) from the status repo's POOL_FAST_LANE. Never raises: a failed read is no mark.
+    A rate limit is not waited for either: the mark is optional, and the statuses would grow old."""
     try:
-        var, date = client.get(f"/repos/{cfg['status_repo']}/actions/variables/{FAST_VARIABLE}")
+        var, date = client.get(f"/repos/{cfg['status_repo']}/actions/variables/{FAST_VARIABLE}", wait=False)
     except Unreadable as exc:
         if "(HTTP 404)" in str(exc):
             return None, "no mark"
@@ -878,19 +997,14 @@ def pick(cfg):
 
 
 def read_and_decide(client, cfg):
-    names = [cfg["mode"]] if cfg["mode"] in cfg["hosts"] else cfg["hosts"]
-    hosts = []
-    for name in names:
-        try:
-            hosts.append(read_host(client, cfg, name))
-        except Unreadable as exc:
-            raise Refused(f"status unreadable: {exc}", hosts) from None
+    hosts = read_hosts(client, cfg)
     try:
         prod = production_reason(client, cfg)
     except Unreadable as exc:
         raise Refused(str(exc), hosts) from None
     if prod:
         raise Refused(prod, hosts)
+    hosts = read_hosts(client, cfg, hosts)   # again only after a rate limit wait
     runner, reason, warn, split_runners = decide(cfg, hosts)
     best, label, note = fast_lane(client, cfg, hosts)
     if best is not None:
