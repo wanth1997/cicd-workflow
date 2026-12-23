@@ -108,7 +108,9 @@ removed. For valid inputs it applies these rules in order.
    failed request or a non-2xx answer, JSON it cannot read, a `v` other than
    1, a field it uses with the wrong type. Fields it does not know are
    ignored. `auto` and `pool` read hosts in order and stop at the first
-   unreadable status. A fixed host mode reads only that host.
+   unreadable status. A fixed host mode reads only that host. A request of
+   rule 3 or 4 refused for GitHub's rate limit is first waited for
+   ([Rate limit](#rate-limit)); a limit never skips a check.
 4. Production labels: a runner in this repository's runner list, or in the
    runner group `runner-group-id` of the repository's organization, with a
    `pool-*` label and a label containing `prod` (any case) fails the step.
@@ -370,6 +372,40 @@ Administration read on the repository (its runner list), and the
 organization's Self-hosted runners read (the runner group's runners). It
 reaches `curl` only on stdin (`--header @-`); it is never in the arguments,
 the log or the outputs, and the responses and their headers are not printed.
+
+#### Rate limit
+
+GitHub refuses a request over its rate limit with HTTP 403 or 429. The
+action takes such an answer for a rate limit when `x-ratelimit-remaining` is
+`0`, `retry-after` is a number of seconds, the status is 429, or the answer's
+message names a rate limit. Any other 403, such as a missing permission,
+fails the step at once.
+
+- It waits until `x-ratelimit-reset` (when `x-ratelimit-remaining` is `0`) or
+  for `retry-after`, the longer when both apply, and sends the same request
+  again. A notice says how long and until when, before each wait.
+- All waits of one pick add up to at most 300 seconds. The pick holds a light
+  slot while it waits: 300 seconds sit out a secondary limit (GitHub's advice
+  without a header is a minute) or the end of the hourly window, not a whole
+  hour. Each wait is at least 5 seconds, then 10, 20, 40 and so on, so
+  repeats are never a tight loop. Give the pick job a `timeout-minutes` of 10
+  or more, or none.
+- A wait that would pass the 300 seconds is not begun. The step fails and
+  says when the limit ends; re-run all jobs after that:
+  `GitHub API rate limit exceeded (HTTP 403), not a fault in the code: it ends at 2026-11-18 03:47:00 UTC, re-run all jobs after that (a pick waits at most 300s in all, 0s used)`.
+- With a missing or malformed header there is no wait: the step fails, and
+  names the rate limit when the answer shows it is one.
+- A status read before a wait is read again after it, so rule 5 never judges
+  an old one. The fast lane's mark is not waited for: a limit there is a
+  failed read (rule 8).
+
+An ordinary pick makes 4 requests: one status per host (two by default), the
+repository runner list and the runner group's. A fixed host makes 3. The fast
+lane's mark is one more, and so is each further 100 runners in a list. The
+rules need them all: each list holds runners the other does not, and each
+status and the mark are read only when their rule asks for them. The limit of a personal access token belongs to its
+user, who shares it with all their other tokens and tools, so it can be used
+up without a single pick.
 
 ### `pool-evidence`
 
