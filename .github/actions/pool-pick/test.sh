@@ -2629,15 +2629,49 @@ limited
 refused "200s and 101s" "the runner group 42 list unreadable: GitHub API rate limit exceeded (HTTP 429)"
 says "200s and 101s" error "(a pick waits at most 300s in all, 200s used)"
 slept_for "200s and 101s" 200
-# A limit that says it is over but is not: the waits grow, then the step fails.
+# The backoff counts the refusals of one request, not of the pick: 295 + 5 fits.
+reset
+refuse repo-runners 429 "$secondary" "retry-after: 295"
+refuse group-runners 429 "$secondary" "retry-after: 5"
+limited
+want "295s and 5s" ubuntu
+slept_for "295s and 5s" "295 5"
+reset
+refuse repo-runners 429 "$secondary" "retry-after: 295"
+refuse group-runners 429 "$secondary" "retry-after: 6"
+limited
+refused "295s and 6s" "the runner group 42 list unreadable: GitHub API rate limit exceeded (HTTP 429), not a fault in the code: it ends at 2026-11-18 03:00:06 UTC, re-run all jobs after that (a pick waits at most 300s in all, 295s used)"
+slept_for "295s and 6s" 295
+reset
+refuse repo-runners 429 "$secondary" "retry-after: 0"
+refuse group-runners 429 "$secondary" "retry-after: 0"
+limited
+want "two requests refused once each" ubuntu
+slept_for "two requests refused once each" "5 5"
+# The backoff is cut to what is left, so a limit that ends in time is always tried again.
+reset
+refuse repo-runners 429 "$secondary" "retry-after: 296"
+refuse group-runners 429 "$secondary" "retry-after: 3"
+limited
+want "296s and 3s" ubuntu
+slept_for "296s and 3s" "296 4"
+# A limit that says it is over but is not: the waits grow, then the step fails
+# and gives no time, because GitHub's is past and the backoff's is not GitHub's.
 for header in "retry-after: 0" "x-ratelimit-reset: $now" "x-ratelimit-reset: $((now - 60))"; do
   reset
   for _ in $(seq 20); do refuse repo-runners 403 "$secondary" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $now" "$header"; done
   limited
-  refused "a limit that never ends ($header)" "GitHub API rate limit exceeded (HTTP 403)"
-  slept_for "a limit that never ends ($header)" "5 10 20 40 80"
-  asked "a limit that never ends ($header)" /example-app/actions/runners 6
+  refused "a limit that never ends ($header)" "the repository runner list unreadable: GitHub API rate limit exceeded (HTTP 403), not a fault in the code: cannot tell when it ends, by GitHub's headers it is over already; re-run all jobs later (a pick waits at most 300s in all, 300s used)"
+  slept_for "a limit that never ends ($header)" "5 10 20 40 80 145"
+  asked "a limit that never ends ($header)" /example-app/actions/runners 7
+  ! grep '^::error' <<<"$out" | grep -q ' UTC' || fail "a limit that never ends ($header): the error gives a time"$'\n'"$out"
 done
+# One that keeps moving: the time is still GitHub's last one, not the backoff's.
+reset
+for _ in $(seq 20); do refuse repo-runners 429 "$secondary" "retry-after: 10"; done
+limited
+refused "a limit that keeps moving" "it ends at 2026-11-18 03:00:10 UTC, re-run all jobs after that (a pick waits at most 300s in all, 300s used)"
+slept_for "a limit that keeps moving" "10 10 20 40 80 140"
 # Without a usable header there is no wait; the failure still names the limit.
 unknown_end() {
   limited
@@ -2711,6 +2745,74 @@ refuse group-runners 429 "$secondary" "retry-after: 60"
 limited
 refused "the limit is back when the status is read again" "status unreadable: win GitHub API rate limit exceeded (HTTP 403)"
 slept_for "the limit is back when the status is read again" 60
+# So is a runner list. Page 1 holds 100 of 101 runners, the last a production one.
+# During the wait before page 2 a runner goes and that one moves to page 1.
+clean=()
+for _ in $(seq 100); do clean+=("self-hosted pool-win-heavy"); done
+for route in repo-runners:"the repository runner list" group-runners:"the runner group 42 list"; do
+  list="${route%%:*}"
+  what="${route#*:}"
+  reset
+  runners "$list" 101 "${clean[@]}"
+  answer "$list"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 60"
+  runners "$list" 100 "${clean[@]:0:99}" "self-hosted pool-ubuntu-heavy prod"
+  runners "$list.p2" 100
+  limited
+  refused "$list: a production runner moves to page 1 during a wait" "1 runner(s) in $what carry a pool label and a prod label"
+  slept_for "$list: a production runner moves to page 1 during a wait" 60
+  # The same wait, nothing moves: both pages are read again from page 1.
+  reset
+  runners "$list" 101 "${clean[@]}"
+  runners "$list.p2" 101 "self-hosted pool-ubuntu-heavy"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 60"
+  limited
+  want "$list: 101 runners, a wait before page 2" ubuntu
+  slept_for "$list: 101 runners, a wait before page 2" 60
+  # Read again, it must still be complete, and its waits come from the same 300 seconds.
+  reset
+  runners "$list" 101 "${clean[@]}"
+  runners "$list.p2" 101
+  refuse "$list.p2" 429 "$secondary" "retry-after: 60"
+  limited
+  refused "$list: incomplete when read again" "$what unreadable: incomplete (100 of 101 runners)"
+  reset
+  runners "$list" 101 "${clean[@]}"
+  runners "$list.p2" 101 "self-hosted pool-ubuntu-heavy"
+  answer "$list"
+  refuse "$list" 429 "$secondary" "retry-after: 101"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 200"
+  limited
+  refused "$list: limited again when read again" "$what unreadable: GitHub API rate limit exceeded (HTTP 429)"
+  slept_for "$list: limited again when read again" 200
+  mv "$tmp/$list.p2.body" "$tmp/unused.body"
+done
+# A wait after a list was read makes that list old too: for the other list ...
+reset
+answer repo-runners
+runners repo-runners 1 "self-hosted pool-win-heavy prod"
+refuse group-runners 429 "$secondary" "retry-after: 60"
+limited
+refused "a production runner appears while the group list waits" "1 runner(s) in the repository runner list carry a pool label and a prod label"
+slept_for "a production runner appears while the group list waits" 60
+# ... and for a status that is read again.
+reset
+answer var-win
+refuse var-win 429 "$secondary" "retry-after: 30"
+refuse group-runners 429 "$secondary" "retry-after: 60"
+answer group-runners
+runners group-runners 1 "self-hosted pool-ubuntu-heavy prod"
+limited
+refused "a production runner appears while a status waits" "1 runner(s) in the runner group 42 list carry a pool label and a prod label"
+slept_for "a production runner appears while a status waits" "60 30"
+# A wait of the last request: that one is new, the rest is read again once.
+reset
+refuse group-runners 429 "$secondary" "retry-after: 60"
+limited
+want "the group list waits" ubuntu
+[[ "$calls" == 8 ]] || fail "the group list waits: $calls requests, want 8: $(cat "$tmp/urls")"
+asked "the group list waits" /runner-groups/42/runners 2
+asked "the group list waits" /example-app/actions/runners 2
 # The fast lane's mark is optional: no wait, no mark, the ordinary pick.
 fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
 fast_reset

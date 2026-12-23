@@ -387,25 +387,30 @@ fails the step at once.
 - All waits of one pick add up to at most 300 seconds. The pick holds a light
   slot while it waits: 300 seconds sit out a secondary limit (GitHub's advice
   without a header is a minute) or the end of the hourly window, not a whole
-  hour. Each wait is at least 5 seconds, then 10, 20, 40 and so on, so
-  repeats are never a tight loop. Give the pick job a `timeout-minutes` of 10
+  hour. A request waits at least 5 seconds, then 10, 20, 40 and so on each
+  time it is refused again, so repeats are never a tight loop; that minimum is
+  cut to what is left of the 300. Give the pick job a `timeout-minutes` of 10
   or more, or none.
-- A wait that would pass the 300 seconds is not begun. The step fails and
-  says when the limit ends; re-run all jobs after that:
+- A limit that ends after the 300 seconds is not waited for. The step fails
+  and says when the limit ends; re-run all jobs after that:
   `GitHub API rate limit exceeded (HTTP 403), not a fault in the code: it ends at 2026-11-18 03:47:00 UTC, re-run all jobs after that (a pick waits at most 300s in all, 0s used)`.
+  That time is always GitHub's. When its headers say that the limit is over
+  and it still refuses, the message says it `cannot tell when it ends`.
 - With a missing or malformed header there is no wait: the step fails, and
   names the rate limit when the answer shows it is one.
-- A status read before a wait is read again after it, so rule 5 never judges
-  an old one. The fast lane's mark is not waited for: a limit there is a
-  failed read (rule 8).
+- What was read before a wait is read again after it, before the pick is
+  made: each status, and each runner list from page 1, also when the wait was
+  between two of its pages. Rules 4 and 5 never judge an old one. The fast
+  lane's mark is not waited for: a limit there is a failed read (rule 8).
 
 An ordinary pick makes 4 requests: one status per host (two by default), the
 repository runner list and the runner group's. A fixed host makes 3. The fast
-lane's mark is one more, and so is each further 100 runners in a list. The
-rules need them all: each list holds runners the other does not, and each
-status and the mark are read only when their rule asks for them. The limit of a personal access token belongs to its
-user, who shares it with all their other tokens and tools, so it can be used
-up without a single pick.
+lane's mark is one more, and so is each further 100 runners in a list; a wait
+adds the reads above. The rules need them all: each list holds runners the
+other does not, and each status and the mark are read only when their rule
+asks for them. The limit of a personal access token belongs to its user, who
+shares it with all their other tokens and tools, so it can be used up without
+a single pick.
 
 ### `pool-evidence`
 
