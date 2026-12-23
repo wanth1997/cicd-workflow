@@ -727,6 +727,13 @@ uses: wanth1997/cicd-workflow/.github/workflows/pr-ci-node-python.yml@v0.14.0
 Pin the actions ([pool actions](#pool-actions), [`release-store`](#release-store))
 to the release's full 40-character commit SHA.
 
+### v0.21.0
+
+- `pool-pick` waits out a GitHub rate limit that ends within 300 seconds and
+  then reads the runner lists and statuses again; a longer one fails the step
+  and says when it ends ([Rate limit](#rate-limit)). Give the pick job a
+  `timeout-minutes` of 10 or more, or none.
+
 ### v0.20.0
 
 - `pool-pick` never picks a GitHub-hosted runner: the jobs run on the pool,
