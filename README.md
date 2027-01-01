@@ -110,13 +110,27 @@ removed. For valid inputs it applies these rules in order.
    ignored. `auto` and `pool` read hosts in order and stop at the first
    unreadable status. A fixed host mode reads only that host. A request of
    rule 3 or 4 refused for GitHub's rate limit is first waited for
-   ([Rate limit](#rate-limit)); a limit never skips a check.
+   ([Rate limit](#rate-limit)); a status that still cannot be read fails the
+   step and names the rate limit.
 4. Production labels: a runner in this repository's runner list, or in the
    runner group `runner-group-id` of the repository's organization, with a
    `pool-*` label and a label containing `prod` (any case) fails the step.
    So does a runner list it cannot read in full (up to 5 pages of 100 per
-   list). Every pick requires both lists to pass. The action stops at the
-   first problem.
+   list), with one exception: when a runner list still cannot be read because
+   the answer itself confirms a GitHub rate limit (HTTP 429, a numeric
+   `retry-after`, or a message naming a rate limit; [Rate limit](#rate-limit))
+   and at least one host that may be picked has a fresh, `accepting` status
+   listing this repository with slots for every requested class, `pool-pick`
+   picks by that status instead of failing and logs in one line that it
+   picked by status and why. When the repository runner list hits that limit
+   before the runner group list is read, `pool-pick` makes no request to the
+   runner group list and says in the warning that the runner group list was
+   not read (so a production runner or missing permission on the unread
+   runner group list is not checked in that pick). Any other failure (bad
+   token, missing permission — including a 403 permission error carrying
+   `x-ratelimit-remaining: 0`, stale or missing status, no accepting host, or
+   a production runner already seen on an earlier page) still fails the step.
+   The action stops at the first problem.
 5. Candidates have a status age of at most 120 seconds, measured from the
    variable's `updated_at` to the API response's `Date` (the pick runner's
    clock is the fallback). The state is `accepting`, `repos` contains the
@@ -361,7 +375,8 @@ jobs:
 
 The step writes the pick line `pool-pick: <mode> picks <runner>: <reason>`
 whole into a notice (a warning when the jobs wait for a host that is not
-ready) and into the job summary; reports read it from the annotation. A
+ready, or when the pick falls back to host status after a runner-list rate
+limit) and into the job summary; reports read it from the annotation. A
 refusal is the error `pool-pick: <mode> fails: <reason>` in the same places.
 An invalid input, the removed mode `github` included, is an error that names
 the input, also in both places. One
@@ -391,13 +406,34 @@ fails the step at once.
   time it is refused again, so repeats are never a tight loop; that minimum is
   cut to what is left of the 300. Give the pick job a `timeout-minutes` of 10
   or more, or none.
-- A limit that ends after the 300 seconds is not waited for. The step fails
-  and says when the limit ends; re-run all jobs after that:
+- A limit that ends after the 300 seconds, or one with a missing or malformed
+  header, is not waited for. When a runner list cannot be read and the answer
+  itself confirms a rate limit (HTTP 429, a numeric `retry-after`, or a
+  message naming a rate limit — not a 403 permission error with
+  `x-ratelimit-remaining: 0` alone), any status read before an earlier wait is
+  read again; if a host that may be picked is fresh, `accepting`, lists this
+  repository, and has slots for every requested class, `pool-pick` picks by
+  that status with a warning annotation and `reason` ending in
+  `; picked by status: GitHub API rate limit exceeded (HTTP <status>) on <list>`
+  (plus `; the runner group list was not read` when the repository runner list
+  was limited before the runner group list was read). It never falls back to a
+  GitHub-hosted runner, and outputs and choices are unchanged whenever both
+  runner lists can be read.
+- This fallback helps when a rate limit hits only the runner lists (for
+  example a secondary limit on the runner list endpoints) or when the quota
+  runs out between the status reads and the runner list reads. Because host
+  statuses and runner lists use the same token, if the whole quota is already
+  used up before the pick starts (or still used up when statuses are read
+  again after a wait), the status read fails after any bounded wait and the
+  step fails naming the quota.
+- Otherwise — when a host status itself cannot be read, when a 403 refusal
+  does not itself confirm a rate limit, or when no host that may be picked is
+  fresh and `accepting` — the step fails and says when the limit ends; re-run
+  all jobs after that:
   `GitHub API rate limit exceeded (HTTP 403), not a fault in the code: it ends at 2026-11-18 03:47:00 UTC, re-run all jobs after that (a pick waits at most 300s in all, 0s used)`.
   That time is always GitHub's. When its headers say that the limit is over
-  and it still refuses, the message says it `cannot tell when it ends`.
-- With a missing or malformed header there is no wait: the step fails, and
-  names the rate limit when the answer shows it is one.
+  and it still refuses, the message says it `cannot tell when it ends`. With
+  a missing or malformed header it says GitHub did not say when it ends.
 - What was read before a wait is read again after it, before the pick is
   made: each status, and each runner list from page 1, also when the wait was
   between two of its pages. Rules 4 and 5 never judge an old one. The fast
