@@ -2558,6 +2558,24 @@ slept_for() {
     fail "$1: not $want waiting notice(s)"$'\n'"$out"
 }
 asked() { [[ "$(grep -cF -- "$2" "$tmp/urls")" == "$3" ]] || fail "$1: $2 not asked $3 time(s): $(cat "$tmp/urls")"; }
+stale_hosts() {
+  var win status-valid-win-accepting.json 121
+  var ubuntu status-valid-ubuntu-accepting.json 121 'repos=["pool-canary","example-app"]'
+}
+# picked_by_status CASE RUNNER WHY: runner list rate-limited, picked by fresh
+# accepting status with one-line warning annotation, summary, and reason output.
+picked_by_status() {
+  want "$1" "$2"
+  says "$1" warning "pool-pick: "
+  says "$1" warning "; picked by status: $3"
+  [[ "$reason" == *"; picked by status: $3"* ]] || fail "$1: reason '$reason' missing '; picked by status: $3'"
+  grep -qF "; picked by status: $3" "$tmp/summary" || fail "$1: not in the summary: $(cat "$tmp/summary")"
+  python3 -I - "$(grep '^::warning title=pool-pick::pool-pick: ' <<<"$out" | sed 's/^::warning title=pool-pick:://')" "$2" <<'PY' || fail "$1: warning does not match PICK_RE"
+import re, sys
+m = re.fullmatch(r"pool-pick: (?P<mode>[A-Za-z0-9_-]+) picks (?P<runner>[a-z0-9]+): (?P<reason>[^\n\r]*)", sys.argv[1])
+assert m and m["runner"] == sys.argv[2] and "; picked by status: " in m["reason"], sys.argv[1]
+PY
+}
 
 # Used up, back soon: every request that must succeed waits, then the pick is the usual one.
 for route in var-win var-ubuntu repo-runners group-runners; do
@@ -2579,7 +2597,8 @@ refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset
 limited
 want "back in 300s" ubuntu
 slept_for "back in 300s" 300
-for route in var-win:"status unreadable: win" repo-runners:"the repository runner list unreadable:" group-runners:"the runner group 42 list unreadable:"; do
+# A status itself rate-limited beyond 300s fails and says the quota is why, even when another host was read.
+for route in var-win:"status unreadable: win" var-ubuntu:"status unreadable: ubuntu"; do
   reset
   refuse "${route%%:*}" 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 301))"
   limited
@@ -2587,28 +2606,70 @@ for route in var-win:"status unreadable: win" repo-runners:"the repository runne
   slept_for "${route%%:*} back in 301s" ""
   grep -qF "it ends at 2026-11-18 03:05:01 UTC, re-run all jobs after that" "$tmp/summary" || fail "back in 301s: not in the summary"
 done
-# A missing permission is no rate limit.
-for left in "x-ratelimit-remaining: 4321" "x-other: 0"; do
+# Runner list rate-limited beyond 300s: fresh accepting status picks by status; stale status fails as before.
+for route in repo-runners:"the repository runner list" group-runners:"the runner group 42 list"; do
+  list="${route%%:*}"
+  what="${route#*:}"
+  for status in 403 429; do
+    reset
+    refuse "$list" "$status" "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 301))"
+    limited
+    picked_by_status "$list back in 301s ($status), fresh accepting" ubuntu "$what hit GitHub API rate limit (HTTP $status, quota used up)"
+    slept_for "$list back in 301s ($status), fresh accepting" ""
+    [[ "$heavy" == '"pool-ubuntu-heavy"' && "$light" == '"pool-ubuntu-light"' ]] || fail "$list 301s: runs_on $(cat "$tmp/out")"
+    if [[ "$list" == repo-runners ]]; then
+      [[ "$calls" == 3 ]] || fail "$list 301s: expected 3 requests, got $calls"
+    else
+      [[ "$calls" == 4 ]] || fail "$list 301s: expected 4 requests, got $calls"
+    fi
+  done
   reset
-  refuse repo-runners 403 "$forbidden" "$left" "x-ratelimit-reset: $((now + 30))"
+  stale_hosts
+  refuse "$list" 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 301))"
   limited
-  refused "a missing permission ($left)" "the repository runner list unreadable: request failed (HTTP 403)"
-  slept_for "a missing permission ($left)" ""
-  asked "a missing permission ($left)" /example-app/actions/runners 1
+  refused "$list back in 301s, stale status" "$what unreadable: GitHub API rate limit exceeded (HTTP 403), not a fault in the code: it ends at 2026-11-18 03:05:01 UTC, re-run all jobs after that (a pick waits at most 300s in all, 0s used); cannot pick by status (win: offline (status 121s old); ubuntu: offline (status 121s old))"
+  slept_for "$list back in 301s, stale status" ""
+  grep -qF "it ends at 2026-11-18 03:05:01 UTC, re-run all jobs after that" "$tmp/summary" || fail "$list back in 301s stale: not in the summary"
 done
-# Secondary limits: retry-after, with quota left.
+# A missing permission is no rate limit: fails at once, even with fresh accepting statuses.
+for list in repo-runners:"the repository runner list" group-runners:"the runner group 42 list"; do
+  route="${list%%:*}"
+  what="${list#*:}"
+  for left in "x-ratelimit-remaining: 4321" "x-other: 0"; do
+    reset
+    refuse "$route" 403 "$forbidden" "$left" "x-ratelimit-reset: $((now + 30))"
+    limited
+    refused "a missing permission on $route ($left)" "$what unreadable: request failed (HTTP 403)"
+    slept_for "a missing permission on $route ($left)" ""
+    if [[ "$route" == repo-runners ]]; then
+      asked "a missing permission ($left)" /example-app/actions/runners 1
+    else
+      asked "a missing permission ($left)" /runner-groups/42/runners 1
+    fi
+  done
+done
+# Secondary limits: short retry-after waits and reads the list; long or headerless falls back to fresh accepting status.
 for status in 403 429; do
   reset
   refuse group-runners "$status" "$secondary" "Retry-After: 60" "x-ratelimit-remaining: 4321" "x-ratelimit-reset: $((now + 3000))"
   limited
   want "secondary limit ($status), retry-after 60" ubuntu
   slept_for "secondary limit ($status), retry-after 60" 60
+  [[ "$reason" == "ubuntu has 2 free heavy slot(s)" ]] || fail "secondary limit 60s ($status): reason '$reason'"
+done
+for status in 403 429; do
+  reset
+  refuse group-runners "$status" "$secondary" "retry-after: 3600" "x-ratelimit-remaining: 4321"
+  limited
+  picked_by_status "secondary limit ($status), retry-after 3600, fresh accepting" ubuntu "the runner group 42 list hit GitHub API secondary rate limit (HTTP $status)"
+  slept_for "secondary limit ($status), retry-after 3600, fresh accepting" ""
 done
 reset
+stale_hosts
 refuse group-runners 429 "$secondary" "retry-after: 3600"
 limited
-refused "secondary limit, retry-after 3600" "it ends at 2026-11-18 04:00:00 UTC, re-run all jobs after that"
-slept_for "secondary limit, retry-after 3600" ""
+refused "secondary limit, retry-after 3600, stale status" "it ends at 2026-11-18 04:00:00 UTC, re-run all jobs after that"
+slept_for "secondary limit, retry-after 3600, stale status" ""
 # Both headers apply: the later end counts.
 reset
 refuse group-runners 403 "$used_up" "retry-after: 20" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 90))"
@@ -2626,9 +2687,18 @@ reset
 refuse repo-runners 429 "$secondary" "retry-after: 200"
 refuse group-runners 429 "$secondary" "retry-after: 101"
 limited
-refused "200s and 101s" "the runner group 42 list unreadable: GitHub API rate limit exceeded (HTTP 429)"
-says "200s and 101s" error "(a pick waits at most 300s in all, 200s used)"
-slept_for "200s and 101s" 200
+picked_by_status "200s and 101s, fresh accepting" ubuntu "the runner group 42 list hit GitHub API secondary rate limit (HTTP 429)"
+slept_for "200s and 101s, fresh accepting" 200
+asked "200s and 101s re-reads statuses" /POOL_STATUS_WIN 2
+asked "200s and 101s re-reads statuses" /POOL_STATUS_UBUNTU 2
+reset
+stale_hosts
+refuse repo-runners 429 "$secondary" "retry-after: 200"
+refuse group-runners 429 "$secondary" "retry-after: 101"
+limited
+refused "200s and 101s, stale status" "the runner group 42 list unreadable: GitHub API rate limit exceeded (HTTP 429)"
+says "200s and 101s, stale status" error "(a pick waits at most 300s in all, 200s used)"
+slept_for "200s and 101s, stale status" 200
 # The backoff counts the refusals of one request, not of the pick: 295 + 5 fits.
 reset
 refuse repo-runners 429 "$secondary" "retry-after: 295"
@@ -2640,8 +2710,15 @@ reset
 refuse repo-runners 429 "$secondary" "retry-after: 295"
 refuse group-runners 429 "$secondary" "retry-after: 6"
 limited
-refused "295s and 6s" "the runner group 42 list unreadable: GitHub API rate limit exceeded (HTTP 429), not a fault in the code: it ends at 2026-11-18 03:00:06 UTC, re-run all jobs after that (a pick waits at most 300s in all, 295s used)"
-slept_for "295s and 6s" 295
+picked_by_status "295s and 6s, fresh accepting" ubuntu "the runner group 42 list hit GitHub API secondary rate limit (HTTP 429)"
+slept_for "295s and 6s, fresh accepting" 295
+reset
+stale_hosts
+refuse repo-runners 429 "$secondary" "retry-after: 295"
+refuse group-runners 429 "$secondary" "retry-after: 6"
+limited
+refused "295s and 6s, stale status" "the runner group 42 list unreadable: GitHub API rate limit exceeded (HTTP 429), not a fault in the code: it ends at 2026-11-18 03:00:06 UTC, re-run all jobs after that (a pick waits at most 300s in all, 295s used)"
+slept_for "295s and 6s, stale status" 295
 reset
 refuse repo-runners 429 "$secondary" "retry-after: 0"
 refuse group-runners 429 "$secondary" "retry-after: 0"
@@ -2655,25 +2732,35 @@ refuse group-runners 429 "$secondary" "retry-after: 3"
 limited
 want "296s and 3s" ubuntu
 slept_for "296s and 3s" "296 4"
-# A limit that says it is over but is not: the waits grow, then the step fails
-# and gives no time, because GitHub's is past and the backoff's is not GitHub's.
+# A limit that says it is over but is not: the waits grow, then with stale hosts the step fails
+# and gives no time, because GitHub's is past and the backoff's is not GitHub's; with fresh
+# accepting hosts it re-reads statuses and picks by status.
 for header in "retry-after: 0" "x-ratelimit-reset: $now" "x-ratelimit-reset: $((now - 60))"; do
   reset
+  stale_hosts
   for _ in $(seq 20); do refuse repo-runners 403 "$secondary" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $now" "$header"; done
   limited
-  refused "a limit that never ends ($header)" "the repository runner list unreadable: GitHub API rate limit exceeded (HTTP 403), not a fault in the code: cannot tell when it ends, by GitHub's headers it is over already; re-run all jobs later (a pick waits at most 300s in all, 300s used)"
-  slept_for "a limit that never ends ($header)" "5 10 20 40 80 145"
-  asked "a limit that never ends ($header)" /example-app/actions/runners 7
+  refused "a limit that never ends ($header), stale status" "the repository runner list unreadable: GitHub API rate limit exceeded (HTTP 403), not a fault in the code: cannot tell when it ends, by GitHub's headers it is over already; re-run all jobs later (a pick waits at most 300s in all, 300s used)"
+  slept_for "a limit that never ends ($header), stale status" "5 10 20 40 80 145"
+  asked "a limit that never ends ($header), stale status" /example-app/actions/runners 7
   ! grep '^::error' <<<"$out" | grep -q ' UTC' || fail "a limit that never ends ($header): the error gives a time"$'\n'"$out"
 done
+reset
+for _ in $(seq 20); do refuse repo-runners 403 "$secondary" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $now" "retry-after: 0"; done
+limited
+picked_by_status "a limit that never ends, fresh accepting" ubuntu "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+slept_for "a limit that never ends, fresh accepting" "5 10 20 40 80 145"
+asked "a limit that never ends, fresh accepting" /POOL_STATUS_WIN 2
+asked "a limit that never ends, fresh accepting" /POOL_STATUS_UBUNTU 2
 # One that keeps moving: the time is still GitHub's last one, not the backoff's.
 reset
+stale_hosts
 for _ in $(seq 20); do refuse repo-runners 429 "$secondary" "retry-after: 10"; done
 limited
-refused "a limit that keeps moving" "it ends at 2026-11-18 03:00:10 UTC, re-run all jobs after that (a pick waits at most 300s in all, 300s used)"
-slept_for "a limit that keeps moving" "10 10 20 40 80 140"
-# Without a usable header there is no wait; the failure still names the limit.
-unknown_end() {
+refused "a limit that keeps moving, stale status" "it ends at 2026-11-18 03:00:10 UTC, re-run all jobs after that (a pick waits at most 300s in all, 300s used)"
+slept_for "a limit that keeps moving, stale status" "10 10 20 40 80 140"
+# Without a usable header there is no wait; stale hosts fail naming the limit, fresh accepting hosts pick by status.
+unknown_end_refused() {
   limited
   refused "$1" "the repository runner list unreadable: GitHub API rate limit exceeded (HTTP $2), not a fault in the code: GitHub did not say when it ends; re-run all jobs later"
   slept_for "$1" ""
@@ -2681,20 +2768,40 @@ unknown_end() {
 }
 for value in '' soon -5 1.5 12345678901 "$((now - 61))" "$((now + 30))x"; do
   reset
+  stale_hosts
   refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $value"
-  unknown_end "x-ratelimit-reset '$value'" 403
+  unknown_end_refused "x-ratelimit-reset '$value', stale status" 403
 done
+reset
+stale_hosts
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0"
+unknown_end_refused "no x-ratelimit-reset, stale status" 403
 reset
 refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0"
-unknown_end "no x-ratelimit-reset" 403
+limited
+picked_by_status "no x-ratelimit-reset, fresh accepting" ubuntu "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+slept_for "no x-ratelimit-reset, fresh accepting" ""
 for value in '' soon -5 1.5 12345678901 "Wed, 18 Nov 2026 03:00:30 GMT"; do
   reset
+  stale_hosts
   refuse repo-runners 429 "$secondary" "retry-after: $value"
-  unknown_end "retry-after '$value'" 429
+  unknown_end_refused "retry-after '$value', stale status" 429
 done
 reset
+stale_hosts
 refuse repo-runners 403 "$secondary" "x-ratelimit-remaining: 4321"
-unknown_end "a secondary limit known by its message only" 403
+unknown_end_refused "a secondary limit known by its message only, stale status" 403
+reset
+refuse repo-runners 403 "$secondary" "x-ratelimit-remaining: 4321"
+limited
+picked_by_status "a secondary limit known by its message only, fresh accepting" ubuntu "the repository runner list hit GitHub API secondary rate limit (HTTP 403)"
+slept_for "a secondary limit known by its message only, fresh accepting" ""
+asked "a secondary limit known by its message only, fresh accepting" /example-app/actions/runners 1
+reset
+refuse repo-runners 429 "Too Many Requests" "x-ratelimit-remaining: 4321"
+limited
+picked_by_status "429 without retry-after or secondary wording, fresh accepting" ubuntu "the repository runner list hit GitHub API rate limit (HTTP 429)"
+slept_for "429 without retry-after or secondary wording, fresh accepting" ""
 for header in "x-ratelimit-remaining: none" "x-ratelimit-remaining: 00" "retry-after: soon"; do
   reset
   refuse repo-runners 403 "$forbidden" "$header" "x-ratelimit-reset: $((now + 30))"
@@ -2702,12 +2809,149 @@ for header in "x-ratelimit-remaining: none" "x-ratelimit-remaining: 00" "retry-a
   refused "403 with '$header'" "the repository runner list unreadable: request failed (HTTP 403)"
   slept_for "403 with '$header'" ""
 done
+# 403 without any rate-limit headers or JSON body fails at once, never picks by status.
+reset
+http repo-runners 403
+printf 'Forbidden' > "$tmp/repo-runners.body"
+pick
+refused "plain 403 non-JSON body" "the repository runner list unreadable: request failed (HTTP 403)"
+# 401 (bad token) fails at once even with rate-limit headers, never picks by status.
+reset
+refuse repo-runners 401 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 301))"
+limited
+refused "HTTP 401 with a used up quota" "the repository runner list unreadable: request failed (HTTP 401)"
+slept_for "HTTP 401 with a used up quota" ""
 # Another status is no limit, whatever its headers say.
 reset
 refuse repo-runners 500 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 30))"
 limited
 refused "HTTP 500 with a used up quota" "request failed (HTTP 500)"
 slept_for "HTTP 500 with a used up quota" ""
+# Rate limit + not accepting (paused, held, draining, unlisted, slotless): never picks by status.
+for state in paused held draining; do
+  reset
+  var win status-valid-win-accepting.json 10 "state=\"$state\""
+  var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' "state=\"$state\""
+  refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+  limited
+  refused "primary limit + both hosts $state" "cannot pick by status (win: $state; ubuntu: $state)"
+  slept_for "primary limit + both hosts $state" ""
+  reset
+  var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' "state=\"$state\""
+  refuse repo-runners 403 "$secondary" "x-ratelimit-remaining: 4321"
+  limited POOL_MODE=ubuntu
+  refused "secondary limit + pinned host $state" "cannot pick by status (ubuntu: $state)"
+  slept_for "secondary limit + pinned host $state" ""
+done
+# Pinned mode: fresh accepting host picks by status; stale host fails.
+reset
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited POOL_MODE=ubuntu
+picked_by_status "primary limit + pinned fresh accepting ubuntu" ubuntu "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+[[ "$calls" == 2 ]] || fail "pinned fallback: expected 2 requests, got $calls"
+reset
+var ubuntu status-valid-ubuntu-accepting.json 121 'repos=["example-app"]'
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited POOL_MODE=ubuntu
+refused "primary limit + pinned stale ubuntu" "cannot pick by status (ubuntu: offline (status 121s old))"
+# One host stale + one host paused: no accepting host, refuses.
+reset
+var win status-valid-win-accepting.json 121
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'state="paused"'
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited
+refused "primary limit + one stale, one paused" "cannot pick by status (win: offline (status 121s old); ubuntu: paused)"
+# One host fresh accepting + one host stale/paused: picks the fresh accepting host.
+reset
+var ubuntu status-valid-ubuntu-accepting.json 121 'repos=["example-app"]'
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited
+picked_by_status "primary limit + win fresh accepting, ubuntu stale" win "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+# Full pool with fresh accepting hosts still picks by status (queues on pool, never GitHub-hosted).
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.queued=2'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.heavy.queued=1'
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited
+picked_by_status "primary limit + full pool accepting" ubuntu "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+[[ "$reason" == "pool full, queued on ubuntu (2 job(s) waiting, this run included); picked by status: the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)" ]] ||
+  fail "full pool fallback reason: '$reason'"
+# Unlisted repo or 0 heavy slots (xl borrow) cannot pick by status for heavy,light; light-only can.
+reset
+var win status-valid-win-accepting.json 10 'repos=["pool-canary"]'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["pool-canary"]'
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited
+refused "primary limit + unlisted repo" "cannot pick by status (win: repo not in repos; ubuntu: repo not in repos)"
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=0' 'classes.heavy.busy=0'
+var ubuntu status-valid-ubuntu-accepting.json 121 'repos=["example-app"]'
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited
+refused "primary limit + 0 heavy slots on win, ubuntu stale" "cannot pick by status (win: no heavy slot; ubuntu: offline (status 121s old))"
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited POOL_CLASSES=light
+picked_by_status "primary limit + light-only workflow with win light slots" win "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+# Rule 6 (mode pool, slowdown, split-heavy) and Rule 9 (light move) work when picking by status.
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=0' 'classes.light.busy=2'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=2' 'classes.light.busy=0'
+refuse repo-runners 429 "$secondary" "retry-after: 600"
+limited POOL_MODE=pool POOL_PREFER=win POOL_FILL=prefer
+picked_by_status "secondary limit + mode pool + light host move" win "the repository runner list hit GitHub API secondary rate limit (HTTP 429)"
+[[ "$heavy" == '"pool-win-heavy"' && "$light" == '"pool-ubuntu-light"' ]] || fail "pool+light fallback: $(cat "$tmp/out")"
+[[ "$reason" == *"; light on ubuntu: "*"; picked by status: "* ]] || fail "pool+light fallback reason: '$reason'"
+reset
+var win status-valid-win-accepting.json 10 'classes.heavy.slots=2' 'classes.heavy.busy=2' 'classes.heavy.queued=4'
+var ubuntu status-valid-ubuntu-accepting.json 10 'repos=["example-app"]' 'classes.heavy.busy=0'
+refuse group-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+limited POOL_SPLIT_HEAVY=true POOL_SLOWDOWN=ubuntu=2.2 POOL_HEAVY_JOBS=4 POOL_PREFER=win
+picked_by_status "primary limit + split-heavy" win "the runner group 42 list hit GitHub API rate limit (HTTP 403, quota used up)"
+[[ "$heavy_runners" == '["win","win","ubuntu","ubuntu"]' ]] || fail "split-heavy fallback: $heavy_runners"
+# Fast lane + runner-list rate limit: still warns and notes picked by status.
+fake_date="Fri, 18 Dec 2026 12:00:00 GMT"
+fast_reset
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 3000000))"
+limited "${marked[@]}"
+picked_by_status "primary limit + fast lane marked" win "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+[[ "$heavy" == '"pool-win-heavy-fast"' ]] || fail "fast lane fallback heavy: $heavy"
+# Fast lane mark also rate-limited under the same exhausted quota: no wait, ordinary label, picked by status.
+fast_reset
+refuse repo-runners 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 3000000))"
+refuse mark 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 3000000))"
+limited "${marked[@]}"
+picked_by_status "primary limit on runner list and fast lane mark" ubuntu "the repository runner list hit GitHub API rate limit (HTTP 403, quota used up)"
+[[ "$heavy" == '"pool-ubuntu-heavy"' ]] || fail "fast lane mark also limited heavy: $heavy"
+lane "primary limit on runner list and fast lane mark" "not read: GitHub API rate limit exceeded (HTTP 403)"
+slept_for "primary limit on runner list and fast lane mark" ""
+fake_date="Wed, 18 Nov 2026 03:00:00 GMT"
+# Status changes during an earlier wait are re-read before deciding whether to fall back.
+reset
+answer var-ubuntu
+var ubuntu status-valid-ubuntu-draining.json 10 'repos=["example-app"]'
+refuse repo-runners 429 "$secondary" "retry-after: 200"
+refuse group-runners 429 "$secondary" "retry-after: 101"
+limited
+picked_by_status "ubuntu drains during wait before fallback" win "the runner group 42 list hit GitHub API secondary rate limit (HTTP 429)"
+slept_for "ubuntu drains during wait before fallback" 200
+reset
+answer var-win
+answer var-ubuntu
+var win status-valid-win-paused.json 10
+var ubuntu status-valid-ubuntu-draining.json 10 'repos=["example-app"]'
+refuse repo-runners 429 "$secondary" "retry-after: 200"
+refuse group-runners 429 "$secondary" "retry-after: 101"
+limited
+refused "both hosts stop accepting during wait before fallback" "cannot pick by status (win: paused; ubuntu: draining)"
+slept_for "both hosts stop accepting during wait before fallback" 200
+reset
+answer var-win
+refuse var-win 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 3000))"
+refuse repo-runners 429 "$secondary" "retry-after: 200"
+refuse group-runners 429 "$secondary" "retry-after: 101"
+limited
+refused "status re-read hits rate limit before fallback" "status unreadable: win GitHub API rate limit exceeded (HTTP 403)"
+slept_for "status re-read hits rate limit before fallback" 200
 # Rule 4 after a wait: the list is read, and what it holds still fails the step.
 reset
 runners repo-runners 1 "self-hosted pool-win-heavy prod"
@@ -2783,8 +3027,74 @@ for route in repo-runners:"the repository runner list" group-runners:"the runner
   refuse "$list" 429 "$secondary" "retry-after: 101"
   refuse "$list.p2" 429 "$secondary" "retry-after: 200"
   limited
-  refused "$list: limited again when read again" "$what unreadable: GitHub API rate limit exceeded (HTTP 429)"
-  slept_for "$list: limited again when read again" 200
+  picked_by_status "$list: limited again when read again, fresh accepting" ubuntu "$what hit GitHub API secondary rate limit (HTTP 429)"
+  slept_for "$list: limited again when read again, fresh accepting" 200
+  reset
+  stale_hosts
+  runners "$list" 101 "${clean[@]}"
+  runners "$list.p2" 101 "self-hosted pool-ubuntu-heavy"
+  answer "$list"
+  refuse "$list" 429 "$secondary" "retry-after: 101"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 200"
+  limited
+  refused "$list: limited again when read again, stale status" "$what unreadable: GitHub API rate limit exceeded (HTTP 429)"
+  slept_for "$list: limited again when read again, stale status" 200
+  # Page 1 clean, page 2 hits an unwaitable rate limit: fresh accepting status picks by status.
+  reset
+  runners "$list" 101 "${clean[@]}"
+  refuse "$list.p2" 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+  limited
+  picked_by_status "$list: page 2 rate-limited, page 1 clean" ubuntu "$what hit GitHub API rate limit (HTTP 403, quota used up)"
+  slept_for "$list: page 2 rate-limited, page 1 clean" ""
+  # Page 1 already contains a production runner, page 2 hits a rate limit: never falls back past it.
+  reset
+  runners "$list" 101 "${clean[@]:0:99}" "self-hosted pool-ubuntu-heavy prod"
+  refuse "$list.p2" 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+  limited
+  refused "$list: page 2 rate-limited after prod runner on page 1" "1 runner(s) in $what carry a pool label and a prod label"
+  slept_for "$list: page 2 rate-limited after prod runner on page 1" ""
+  # Page 1 has a runner without labels (100 entries so page 2 is fetched), page 2 hits a rate limit: fails closed.
+  reset
+  python3 -I - "$tmp/$list.body" <<'PY'
+import json, sys
+runners = [{"id": i, "name": f"runner-{i}", "labels": [{"name": "pool-win-heavy"}]} for i in range(99)]
+runners.append({"id": 99, "name": "x"})
+json.dump({"total_count": 101, "runners": runners}, open(sys.argv[1], "w", encoding="utf-8"))
+PY
+  refuse "$list.p2" 403 "$used_up" "x-ratelimit-remaining: 0" "x-ratelimit-reset: $((now + 600))"
+  limited
+  refused "$list: page 2 rate-limited after malformed page 1" "$what unreadable: a runner without labels"
+  slept_for "$list: page 2 rate-limited after malformed page 1" ""
+  # Paginated wait-and-restart: post-wait page 2 sees a production runner, then restarted page 1 hits an unwaitable limit.
+  reset
+  runners "$list" 101 "${clean[@]}"
+  runners "$list.p2" 101 "self-hosted pool-ubuntu-heavy prod"
+  answer "$list"
+  refuse "$list" 429 "$secondary" "retry-after: 101"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 200"
+  limited
+  refused "$list: post-wait page 2 prod runner preserved when restart hits limit" "1 runner(s) in $what carry a pool label and a prod label"
+  slept_for "$list: post-wait page 2 prod runner preserved when restart hits limit" 200
+  # Paginated wait-and-restart: post-wait page 2 sees a production runner, restarted page 1 is clean, round-2 page 2 hits limit.
+  reset
+  runners "$list" 101 "${clean[@]}"
+  runners "$list.p2" 101 "self-hosted pool-ubuntu-heavy prod"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 200"
+  answer "$list.p2"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 101"
+  limited
+  refused "$list: post-wait page 2 prod runner preserved when round-2 page 2 hits limit" "1 runner(s) in $what carry a pool label and a prod label"
+  slept_for "$list: post-wait page 2 prod runner preserved when round-2 page 2 hits limit" 200
+  # Paginated wait-and-restart: page 1 has a prod runner, page 2 waits cleanly, restarted page 1 hits unwaitable limit.
+  reset
+  runners "$list" 101 "${clean[@]:0:99}" "self-hosted pool-ubuntu-heavy prod"
+  runners "$list.p2" 101 "self-hosted pool-ubuntu-heavy"
+  answer "$list"
+  refuse "$list" 429 "$secondary" "retry-after: 101"
+  refuse "$list.p2" 429 "$secondary" "retry-after: 200"
+  limited
+  refused "$list: page 1 prod runner preserved across wait-and-restart limit" "1 runner(s) in $what carry a pool label and a prod label"
+  slept_for "$list: page 1 prod runner preserved across wait-and-restart limit" 200
   mv "$tmp/$list.p2.body" "$tmp/unused.body"
 done
 # A wait after a list was read makes that list old too: for the other list ...
