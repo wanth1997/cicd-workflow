@@ -25,13 +25,20 @@ Rules, in order:
    does a runner list it cannot read in full. Without a valid
    runner-group-id (a positive integer) the group cannot be checked, so the
    step fails before any lookup. Exception: when a runner list still cannot
-   be read because of a GitHub rate limit (403 or 429 with quota used up,
-   or a secondary limit) and at least one host status that can be picked is
-   fresh, accepting, lists this repository and has slots for every class
-   (rules 5-6), pool-pick picks by that status instead of failing, and logs
-   in one line that it picked by status and why. Any other failure (missing
-   permission, bad token, stale or missing status, no accepting host, or a
-   production runner already seen) still fails the step.
+   be read because of a confirmed GitHub rate limit (HTTP 429, a numeric
+   retry-after, or a message naming a rate limit — not a 403 permission
+   error carrying x-ratelimit-remaining: 0 alone) and at least one host
+   status that can be picked is fresh, accepting, lists this repository and
+   has slots for every class (rules 5-6), pool-pick picks by that status
+   instead of failing, and logs in one line that it picked by status and
+   why. If the repository runner list hits that limit before the runner
+   group list is read, pool-pick makes no further request to the runner
+   group list and says in the warning that the runner group list was not
+   read. Any other failure (missing permission, bad token, stale or missing
+   status, no accepting host, or a production runner already seen) still
+   fails the step. Because statuses and runner lists use the same token, a
+   quota already used up before the pick (or during a post-wait status
+   re-read) still fails at the status read after its bounded wait.
 5. Candidates: a fresh status (updated at most 120 seconds ago by the
    GitHub clock), state accepting, this repository in `repos`, a slot for
    every class the workflow uses.
@@ -110,14 +117,17 @@ later is not waited for. Without a usable header there is no wait. A status
 or a runner list read before a wait, a list with a wait between two of its
 pages too, is read again after it, a list from page 1, so rules 4 and 5
 never judge an old one. When a runner list still cannot be read because of a
-rate limit, statuses older than the last wait are read again; if a host that
-may be picked has a fresh, accepting status with the needed slots, pool-pick
-picks by that status (with a warning annotation that says in one line it
-picked by status and why). Otherwise — including when a status itself cannot
-be read, or every host is stale or not accepting — the step fails and says
-when the limit ends, by GitHub's headers only: when they say it is over
-already, it says that the end is unknown. The fast lane's mark (rule 8) is
-never waited for: a limit there is a failed read, no mark.
+confirmed rate limit (HTTP 429, a numeric retry-after, or a message naming
+a rate limit), statuses older than the last wait are read again; if a host
+that may be picked has a fresh, accepting status with the needed slots,
+pool-pick picks by that status (with a warning annotation that says in one
+line it picked by status and why, and notes when the runner group list was
+not read). Otherwise — including when a status itself cannot be read, a 403
+answer does not itself confirm a rate limit, or every host is stale or not
+accepting — the step fails and says when the limit ends, by GitHub's headers
+only: when they say it is over already, it says that the end is unknown. The
+fast lane's mark (rule 8) is never waited for: a limit there is a failed
+read, no mark.
 
 The token reaches curl on stdin only (`--header @-`); neither the token, the
 responses nor their headers are printed. It is removed from the environment
@@ -188,28 +198,22 @@ class Unreadable(Exception):
 
 class RateLimited(Unreadable):
     """GitHub's rate limit refused the request. seconds: until it ends, by the
-    answer's headers, or None when they do not say; now: the answer's time."""
+    answer's headers, or None when they do not say; now: the answer's time;
+    confirmed: the answer itself names a limit (HTTP 429, numeric retry-after,
+    or a message naming a rate limit), not x-ratelimit-remaining: 0 alone."""
 
-    def __init__(self, status, seconds, now, kind="rate limit"):
+    def __init__(self, status, seconds, now, confirmed=True):
         super().__init__(f"GitHub API rate limit exceeded (HTTP {status})")
-        self.status = status
         self.seconds = seconds
         self.now = now
-        self.kind = kind
+        self.confirmed = confirmed
 
     def after(self, seconds):
         return (self.now + datetime.timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    def summary(self):
-        if self.kind == "quota used up":
-            return f"GitHub API rate limit (HTTP {self.status}, quota used up)"
-        if self.kind == "secondary rate limit":
-            return f"GitHub API secondary rate limit (HTTP {self.status})"
-        return f"GitHub API rate limit (HTTP {self.status})"
-
 
 class RateLimitExhausted(Unreadable):
-    """A rate limit could not be waited out (unknown end or beyond MAX_WAIT_SECONDS)."""
+    """A confirmed rate limit could not be waited out (unknown end or beyond MAX_WAIT_SECONDS)."""
 
     def __init__(self, message, summary):
         super().__init__(message)
@@ -399,23 +403,20 @@ class Client:
 
     def wait_out(self, limit, minimum):
         """Sleep until the rate limit ends, for minimum seconds at least while the
-        budget lasts, or raise RateLimitExhausted when the end is unknown or too late."""
+        budget lasts, or raise RateLimitExhausted (when confirmed) / Unreadable
+        when the end is unknown or too late."""
         if limit.seconds is None:
-            raise RateLimitExhausted(
-                f"{limit}, not a fault in the code: GitHub did not say when it ends; "
-                "re-run all jobs later",
-                limit.summary(),
-            ) from None
+            message = (f"{limit}, not a fault in the code: GitHub did not say when it ends; "
+                       "re-run all jobs later")
+            raise (RateLimitExhausted(message, str(limit)) if limit.confirmed else Unreadable(message)) from None
         left = MAX_WAIT_SECONDS - self.waited
         if left <= 0 or limit.seconds > left:
             # Only GitHub's own time is given as the end, never one from the minimum.
             end = (f"it ends at {limit.after(limit.seconds)}, re-run all jobs after that" if limit.seconds > 0 else
                    "cannot tell when it ends, by GitHub's headers it is over already; re-run all jobs later")
-            raise RateLimitExhausted(
-                f"{limit}, not a fault in the code: {end} "
-                f"(a pick waits at most {MAX_WAIT_SECONDS}s in all, {self.waited}s used)",
-                limit.summary(),
-            ) from None
+            message = (f"{limit}, not a fault in the code: {end} "
+                       f"(a pick waits at most {MAX_WAIT_SECONDS}s in all, {self.waited}s used)")
+            raise (RateLimitExhausted(message, str(limit)) if limit.confirmed else Unreadable(message)) from None
         seconds = max(limit.seconds, min(minimum, left))
         self.waited += seconds
         # Flushed: the log must say why the step stands still while it does.
@@ -485,8 +486,8 @@ def rate_limit(status, headers, body):
     retry_after, reset = (int(text) if re.fullmatch(r"[0-9]{1,10}", text) else None
                           for text in (headers.get("retry-after", ""), headers.get("x-ratelimit-reset", "")))
     used_up = headers.get("x-ratelimit-remaining") == "0"
-    msg_kind = rate_limit_message_kind(body)
-    if not (status == "429" or used_up or retry_after is not None or msg_kind is not None):
+    confirmed = status == "429" or retry_after is not None or names_rate_limit(body)
+    if not (confirmed or used_up):
         return None
     ends = []   # seconds from now; None for a header that applies but cannot be used
     if "retry-after" in headers:
@@ -494,29 +495,18 @@ def rate_limit(status, headers, body):
     if used_up:
         left = None if reset is None else reset - int(now.timestamp())
         ends.append(left if left is not None and left >= -RESET_SKEW_SECONDS else None)
-    kind = ("quota used up" if used_up else
-            "secondary rate limit" if msg_kind == "secondary rate limit" or retry_after is not None else
-            "rate limit")
-    return RateLimited(status, None if not ends or None in ends else max(ends), now, kind)
+    return RateLimited(status, None if not ends or None in ends else max(ends), now, confirmed)
 
 
-def rate_limit_message_kind(path):
-    """'secondary rate limit', 'rate limit', or None from the refusal's message:
-    a secondary limit may have no header that marks it."""
+def names_rate_limit(path):
+    """Whether the refusal's message names a rate limit: a secondary one may have no header that does."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError, RecursionError):
-        return None
+        return False
     message = data.get("message") if isinstance(data, dict) else None
-    if not isinstance(message, str):
-        return None
-    lower = message.lower()
-    if "secondary rate limit" in lower:
-        return "secondary rate limit"
-    if "rate limit" in lower:
-        return "rate limit"
-    return None
+    return isinstance(message, str) and "rate limit" in message.lower()
 
 
 def parse_time(text):
@@ -753,7 +743,7 @@ def read_runners(client, path, what):
         except RateLimitExhausted as exc:
             # Never fall back past a production runner (or invalid entry) already seen on any page.
             check_seen_runners([runners, *reversed(seen)], what)
-            raise RateLimitExhausted(f"{what} unreadable: {exc}", f"{what} hit {exc.summary}") from None
+            raise RateLimitExhausted(f"{what} unreadable: {exc}", f"{exc.summary} on {what}") from None
         except Unreadable as exc:
             raise Unreadable(f"{what} unreadable: {exc}") from None
         if not isinstance(data, dict) or not is_int(data.get("total_count")) \
@@ -782,13 +772,21 @@ def production_reason(client, cfg, passed):
     """Why a runner list fails rule 4, or None. passed holds client.waited at the
     read of each list that passed; one with no wait since is not read again."""
     org = cfg["repository"].split("/", 1)[0]
-    lists = [(f"/repos/{cfg['repository']}/actions/runners", "the repository runner list"),
-             (f"/orgs/{org}/actions/runner-groups/{cfg['group']}/runners",
-              f"the runner group {cfg['group']} list")]
+    repo_path = f"/repos/{cfg['repository']}/actions/runners"
+    group_path = f"/orgs/{org}/actions/runner-groups/{cfg['group']}/runners"
+    lists = [(repo_path, "the repository runner list"),
+             (group_path, f"the runner group {cfg['group']} list")]
     for path, what in lists:
         if passed.get(path) == client.waited:
             continue
-        runners, waited = read_runners(client, path, what)
+        try:
+            runners, waited = read_runners(client, path, what)
+        except RateLimitExhausted as exc:
+            if path == repo_path and passed.get(group_path) != client.waited:
+                raise RateLimitExhausted(
+                    str(exc), f"{exc.summary}; the runner group list was not read"
+                ) from None
+            raise
         hits = prod_runner_hits(runners)
         if hits:
             return f"{hits} runner(s) in {what} carry a pool label and a prod label"
@@ -796,27 +794,21 @@ def production_reason(client, cfg, passed):
     return None
 
 
-def can_pick_by_status(cfg, hosts):
-    """Whether at least one host pick may choose has a fresh, accepting status
-    that can take the run now (no waiting on stale, non-accepting or slotless hosts)."""
-    return any(eligible(h, cfg) and h["fresh"] and h["state"] == "accepting" for h in hosts)
-
-
 def read_checked_hosts(client, cfg):
     """-> (hosts, fallback): the status of every host the mode reads, after
     both runner lists passed rule 4 (fallback is None), or after a runner list
-    hit a rate limit that could not be waited out and a fresh accepting host
-    status lets the run proceed (fallback says which list and why). What was
-    read before a rate limit wait is read again, until nothing is older than
-    the last wait: each round more takes another wait, and the waits are
-    bounded. Raises Refused."""
+    hit a confirmed rate limit that could not be waited out and a fresh
+    accepting host status lets the run proceed (fallback says which list and
+    why). What was read before a rate limit wait is read again, until nothing
+    is older than the last wait: each round more takes another wait, and the
+    waits are bounded. Raises Refused."""
     hosts, passed = read_hosts(client, cfg), {}
     while True:
         try:
             prod = production_reason(client, cfg, passed)
         except RateLimitExhausted as exc:
             hosts = read_hosts(client, cfg, hosts)
-            if can_pick_by_status(cfg, hosts):
+            if candidates(cfg, hosts):
                 return hosts, exc.summary
             raise Refused(f"{exc}; cannot pick by status ({describe(hosts, cfg)})", hosts) from None
         except Unreadable as exc:
@@ -847,6 +839,11 @@ def host_problems(h, cfg):
 def eligible(h, cfg):
     """Has slots for this repository's jobs now (rule 5): listed, with every class."""
     return h["listed"] and all(h["slots"][c] > 0 for c in cfg["classes"])
+
+
+def candidates(cfg, hosts):
+    """Rule 5 candidates: eligible, fresh, and accepting."""
+    return [h for h in hosts if eligible(h, cfg) and h["fresh"] and h["state"] == "accepting"]
 
 
 def serves(h, cfg):
@@ -1045,7 +1042,7 @@ def decide(cfg, hosts):
         if problems:
             return h["host"], f"pinned to {h['host']}, {', '.join(problems)}: the jobs wait for it", True, None
         return h["host"], f"pinned to {h['host']} ({h['free'][cfg['main']]} free {cfg['main']} slot(s))", False, None
-    cands = [h for h in hosts if eligible(h, cfg) and h["fresh"] and h["state"] == "accepting"]
+    cands = candidates(cfg, hosts)
     if cands:
         if cfg["split_heavy"] and "heavy" in cfg["classes"] and cfg["heavy_jobs"] > 1:
             best, split_runners, reason = choose_split(cands, cfg)
